@@ -1,0 +1,35 @@
+services:
+  - type: web
+    name: smartfoodcourt-api
+    runtime: python
+    plan: free
+    buildCommand: pip install -r backend/requirements.txt
+    startCommand: cd backend && alembic upgrade head && cd .. && python database/seed.py && uvicorn backend.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.11.9"
+      - key: APP_NAME
+        value: SmartFoodCourt
+      - key: APP_ENV
+        value: production
+      - key: DEBUG
+        value: "false"
+      - key: USE_SQLITE_FALLBACK
+        value: "false"
+      - key: ALLOW_SIMULATED_PAYMENT_FALLBACK
+        value: "true"
+      - key: SECRET_KEY
+        generateValue: true
+      - key: QR_HMAC_SECRET
+        generateValue: true
+      - key: CORS_ORIGINS
+        sync: false
+      - key: DATABASE_URL
+        fromDatabase:
+          name: smartfoodcourt-db
+          property: connectionString
+
+databases:
+  - name: smartfoodcourt-db
+    plan: free
