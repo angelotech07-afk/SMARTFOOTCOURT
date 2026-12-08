@@ -32,6 +32,7 @@ backend/.env.*
 *.key
 
 # Uploads, logs & ML artifacts (keep folder structure)
+.netlify/
 backend/backend/
 backend/static/uploads/*
 !backend/static/uploads/.gitkeep
