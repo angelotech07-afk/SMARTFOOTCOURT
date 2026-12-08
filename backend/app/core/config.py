@@ -1,6 +1,8 @@
 from functools import lru_cache
 from pathlib import Path
+import secrets
 from typing import List
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT_DIR = Path(__file__).resolve().parents[3]
@@ -11,11 +13,11 @@ class Settings(BaseSettings):
     APP_ENV: str = "development"
     DEBUG: bool = True
 
-    SECRET_KEY: str = "smartcanteen-dev-jwt-secret-key-2026-academic-project-32bytes"
+    SECRET_KEY: str = Field(default_factory=lambda: secrets.token_urlsafe(32))
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 720
 
-    DATABASE_URL: str = "postgresql+psycopg2://postgres:postgres@localhost:5432/smartcanteen"
+    DATABASE_URL: str = ""
     USE_SQLITE_FALLBACK: bool = False
     SQLITE_FALLBACK_URL: str = f"sqlite:///{(ROOT_DIR / 'smartcanteen_dev.db').as_posix()}"
     AUTO_SEED_ON_STARTUP: bool = False
@@ -28,7 +30,7 @@ class Settings(BaseSettings):
     RAZORPAY_KEY_SECRET: str = ""
     ALLOW_SIMULATED_PAYMENT_FALLBACK: bool = True
 
-    QR_HMAC_SECRET: str = "smartcanteen-qr-hmac-secret-key-2026-academic"
+    QR_HMAC_SECRET: str = Field(default_factory=lambda: secrets.token_urlsafe(32))
     QR_EXPIRY_HOURS: int = 12
 
     UPLOAD_DIR: str = str(ROOT_DIR / "backend" / "static" / "uploads")
@@ -73,6 +75,8 @@ class Settings(BaseSettings):
                 return f"sqlite:///{(ROOT_DIR / rel).as_posix()}"
             return url
         url = self.DATABASE_URL.strip()
+        if not url:
+            raise ValueError("DATABASE_URL must be configured when USE_SQLITE_FALLBACK=false.")
         if url.startswith("postgres://"):
             url = "postgresql+psycopg2://" + url[len("postgres://"):]
         elif url.startswith("postgresql://"):

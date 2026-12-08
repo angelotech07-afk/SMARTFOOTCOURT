@@ -9,7 +9,7 @@ for p in (str(BACKEND_DIR), str(ROOT_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
@@ -25,10 +25,14 @@ settings = get_settings()
 logger = logging.getLogger("smartfoodcourt")
 
 if settings.APP_ENV.lower() == "production":
+    if not settings.SECRET_KEY.strip() or "replace-with" in settings.SECRET_KEY:
+        raise RuntimeError("SECRET_KEY must be set to a secure random value in production.")
+    if not settings.QR_HMAC_SECRET.strip() or "replace-with" in settings.QR_HMAC_SECRET:
+        raise RuntimeError("QR_HMAC_SECRET must be set to a secure random value in production.")
     if "dev-jwt-secret" in settings.SECRET_KEY or "academic" in settings.SECRET_KEY:
-        logger.warning("SECURITY WARNING: Replace default SECRET_KEY in production environment variables.")
+        logger.warning("SECURITY WARNING: Replace dev SECRET_KEY in production environment variables.")
     if "academic" in settings.QR_HMAC_SECRET:
-        logger.warning("SECURITY WARNING: Replace default QR_HMAC_SECRET in production environment variables.")
+        logger.warning("SECURITY WARNING: Replace dev QR_HMAC_SECRET in production environment variables.")
 
 app = FastAPI(
     title="SmartFoodCourt – AI-Based Smart Ordering & Queue Management API",
@@ -90,7 +94,13 @@ def root_status():
 
 @app.get("/api/health", tags=["Health"])
 def health_check(db: Session = Depends(get_db)):
-    db.execute(text("SELECT 1"))
+    try:
+        db.execute(text("SELECT 1"))
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Database health check failed: {type(exc).__name__}",
+        )
     return {
         "status": "ok",
         "app": settings.APP_NAME,

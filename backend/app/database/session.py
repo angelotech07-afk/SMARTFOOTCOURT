@@ -9,13 +9,15 @@ def _build_engine():
     settings = get_settings()
     url = settings.active_database_url
     connect_args = {}
+    engine_kwargs = {"pool_pre_ping": True, "future": True}
     if url.startswith("sqlite"):
         connect_args = {"check_same_thread": False, "timeout": 30.0}
+    else:
+        engine_kwargs["pool_recycle"] = 300
     engine = create_engine(
         url,
-        pool_pre_ping=True,
         connect_args=connect_args,
-        future=True,
+        **engine_kwargs,
     )
     if url.startswith("sqlite"):
         @event.listens_for(engine, "connect")

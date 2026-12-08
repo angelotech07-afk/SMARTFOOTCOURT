@@ -1,7 +1,7 @@
 """Mark seeded SC-DEMO-* orders as sample data so student accounts open cleanly.
 
 Revision ID: 0006_clean_demo_orders_flag
-Revises: 0005_student_collection_confirmation
+Revises: 0005_student_collection
 Create Date: 2026-12-03
 """
 
@@ -10,7 +10,7 @@ import sqlalchemy as sa
 
 
 revision = "0006_clean_demo_orders_flag"
-down_revision = "0005_student_collection_confirmation"
+down_revision = "0005_student_collection"
 branch_labels = None
 depends_on = None
 

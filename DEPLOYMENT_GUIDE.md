@@ -51,6 +51,7 @@ Local SQLite (`smartcanteen_dev.db`) is suitable **only** for local academic tes
 3. Ensure `USE_SQLITE_FALLBACK=false` in the backend environment variables.
 4. `backend/app/core/config.py` automatically normalizes `postgres://` and `postgresql://` URLs to `postgresql+psycopg2://` for SQLAlchemy.
 5. **Preserve Existing Models & Migrations:** The included Alembic migrations (`database/migrations/versions/0001` through `0006`) create all tables (`users`, `student_profiles`, `staff_profiles`, `food_categories`, `food_items`, `inventory`, `orders`, `order_items`, `payments`, `qr_tokens`, `order_status_history`, `pickup_lane_configs`, `complaints`, `complaint_messages`, `complaint_history`, `student_feedbacks`, `user_notifications`, `demand_predictions`, `food_wastage_records`).
+   - All revision identifiers are `<= 32` characters (`0001_initial` → `0002_expand_menu_fields` → `0003_complaints_and_feedback` → `0004_multi_lane_pickup_system` → `0005_student_collection` → `0006_clean_demo_orders_flag`) to satisfy PostgreSQL's default `alembic_version.version_num` `VARCHAR(32)` constraint. If an earlier deploy stopped at `0004_multi_lane_pickup_system`, re-running `alembic upgrade head` automatically resumes cleanly to `0006_clean_demo_orders_flag` without touching existing data or dropping `alembic_version`.
 
 > **Note on existing local SQLite data:** Your local `smartcanteen_dev.db` remains untouched on your computer. On your brand-new cloud PostgreSQL instance, running `alembic upgrade head` + `python database/seed.py` initializes the 12 categories, 148 food items & photo references, 4 pickup racks (`A–D`), demo accounts, and initial ML training safely and idempotently.
 
@@ -70,10 +71,10 @@ Local SQLite (`smartcanteen_dev.db`) is suitable **only** for local academic tes
      ```
    - **Start Command**:
      ```bash
-     cd backend && alembic upgrade head && cd .. && python database/seed.py && uvicorn backend.main:app --host 0.0.0.0 --port $PORT
+     cd backend && alembic upgrade head && cd .. && python database/seed.py && uvicorn backend.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips='*'
      ```
    - **Health Check Path**: `/api/health`
-4. Add **Backend Environment Variables** in Render → **Environment**:
+4. Add **Backend Environment Variables** in Render → **Environment** (pre-configured when using `render.yaml` Blueprint):
 
 | Key | Value |
 | :--- | :--- |
@@ -88,7 +89,7 @@ Local SQLite (`smartcanteen_dev.db`) is suitable **only** for local academic tes
 | `ALLOW_SIMULATED_PAYMENT_FALLBACK` | `true` |
 | `RAZORPAY_KEY_ID` | *(Leave blank for Simulated Payment Mode, or enter `rzp_test_...` only)* |
 | `RAZORPAY_KEY_SECRET` | *(Leave blank unless using Razorpay TEST mode)* |
-| `CORS_ORIGINS` | `http://localhost:5173,https://<YOUR-NETLIFY-SITE>.netlify.app` |
+| `CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173,https://smartfoodcourt-angelotech.netlify.app` |
 
 5. Deploy and verify the backend URL returned by Render:
    - Open `https://<your-backend>.onrender.com/api/health` → should return `{"status":"ok","database_connected":true,"database_mode":"postgresql",...}`.

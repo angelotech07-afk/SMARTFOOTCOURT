@@ -1,6 +1,6 @@
 """Add student-side collection confirmation audit columns to orders.
 
-Revision ID: 0005_student_collection_confirmation
+Revision ID: 0005_student_collection
 Revises: 0004_multi_lane_pickup_system
 Create Date: 2026-12-03
 """
@@ -10,7 +10,7 @@ import sqlalchemy as sa
 from sqlalchemy import inspect
 
 
-revision = "0005_student_collection_confirmation"
+revision = "0005_student_collection"
 down_revision = "0004_multi_lane_pickup_system"
 branch_labels = None
 depends_on = None
