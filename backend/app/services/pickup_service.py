@@ -16,6 +16,7 @@ from app.models.enums import (
 )
 from app.models.order import Order, OrderItem, OrderStatusHistory, PickupLaneConfig
 from app.models.user import User
+from app.services.inventory_service import lock_order_row
 from app.services.qr_service import verify_qr_or_token
 
 # Process-level synchronization for SQLite concurrency + atomic SQL checks
@@ -292,6 +293,9 @@ def lookup_order_by_token_or_qr(
     if order.status == OrderStatus.CANCELLED:
         return False, f"Order {order.order_number} was cancelled.", order, "TOKEN"
 
+    if order.status == OrderStatus.CANCELLATION_PENDING:
+        return False, f"Order {order.order_number} cancellation and refund are currently in progress.", order, "TOKEN"
+
     if order.status in COLLECTED_ORDER_STATUSES or order.collected_at is not None:
         return (
             False,
@@ -404,12 +408,20 @@ def confirm_physical_handover(
         if not target_order:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found for handover.")
 
-        db.refresh(target_order)
+        target_order = lock_order_row(db, target_order.id)
+        if not target_order:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found for handover.")
+
         has_paid = any(p.status == PaymentStatus.SUCCESSFUL for p in target_order.payments)
         if not has_paid or target_order.status == OrderStatus.AWAITING_PAYMENT:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Unpaid order cannot be collected.",
+            )
+        if target_order.status == OrderStatus.CANCELLATION_PENDING:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Order cancellation and refund are in progress and cannot be collected.",
             )
         if target_order.status == OrderStatus.CANCELLED:
             raise HTTPException(
@@ -450,11 +462,10 @@ def confirm_student_collection(
 ) -> Order:
     """Allow an authenticated student to mark their own Ready order as Completed once."""
     with _HANDOVER_LOCK:
-        target_order = db.get(Order, order_id)
+        target_order = lock_order_row(db, order_id)
         if not target_order:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found.")
 
-        db.refresh(target_order)
         if target_order.student_id != student_user.id:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -465,6 +476,12 @@ def confirm_student_collection(
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="This order has already been collected. QR token expired.",
+            )
+
+        if target_order.status == OrderStatus.CANCELLATION_PENDING:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Order cancellation and refund are in progress and cannot be marked as collected.",
             )
 
         if target_order.status == OrderStatus.CANCELLED:

@@ -1,6 +1,7 @@
 import { NavLink, Outlet, useNavigate } from 'react-router-dom';
 import {
   BarChart3,
+  Boxes,
   ChefHat,
   ClipboardList,
   History,
@@ -13,7 +14,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 
-export default function StaffLayout({ wsStatus }) {
+export default function StaffLayout({ wsStatus, alertCount = 0 }) {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
 
@@ -24,6 +25,7 @@ export default function StaffLayout({ wsStatus }) {
 
   const navItems = [
     { to: '/staff/queue', label: 'Kitchen Orders', icon: ClipboardList },
+    { to: '/staff/inventory', label: 'Inventory & Stock', icon: Boxes, badge: alertCount },
     { to: '/staff/verify', label: 'QR Pickup Scanner', icon: QrCode },
     { to: '/staff/history', label: 'Collection History', icon: History },
     { to: '/staff/summary', label: 'Daily Summary', icon: BarChart3 },
@@ -63,7 +65,12 @@ export default function StaffLayout({ wsStatus }) {
                   }
                 >
                   <Icon className="h-4 w-4" aria-hidden="true" />
-                  {item.label}
+                  <span className="flex-1">{item.label}</span>
+                  {item.badge > 0 && (
+                    <span className="rounded-full bg-rose-500 px-2 py-0.5 text-[10px] font-black text-white">
+                      {item.badge}
+                    </span>
+                  )}
                 </NavLink>
               );
             })}

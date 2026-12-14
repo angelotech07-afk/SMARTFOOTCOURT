@@ -16,6 +16,7 @@ class FoodType(str, enum.Enum):
 class OrderStatus(str, enum.Enum):
     AWAITING_PAYMENT = "Awaiting Payment"
     PAID = "Paid"
+    CANCELLATION_PENDING = "Cancellation Pending"
     COLLECTED = "Collected"
     # Historical statuses preserved so existing database records remain readable
     CONFIRMED = "Confirmed"
@@ -58,6 +59,23 @@ class PaymentStatus(str, enum.Enum):
 class PaymentProvider(str, enum.Enum):
     RAZORPAY_TEST = "razorpay_test"
     SIMULATED_ACADEMIC = "simulated_academic"
+
+
+class ReservationStatus(str, enum.Enum):
+    RESERVED = "RESERVED"
+    CONSUMED = "CONSUMED"
+    RELEASED = "RELEASED"
+    RESTORED = "RESTORED"
+
+
+class StockMovementType(str, enum.Enum):
+    INITIAL_STOCK = "INITIAL_STOCK"
+    RESTOCK = "RESTOCK"
+    MANUAL_ADJUSTMENT = "MANUAL_ADJUSTMENT"
+    ORDER_RESERVED = "ORDER_RESERVED"
+    PAYMENT_CONFIRMED = "PAYMENT_CONFIRMED"
+    RESERVATION_RELEASED = "RESERVATION_RELEASED"
+    ORDER_CANCELLED_RESTORE = "ORDER_CANCELLED_RESTORE"
 
 
 class ComplaintCategory(str, enum.Enum):

@@ -494,8 +494,10 @@ export default function StudentMenuPage({ activeOrders = [] }) {
         <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
           {menuItems.map((item) => {
             const qty = cartQtyMap[item.id] || 0;
-            const stock = item.inventory?.current_stock ?? 99;
-            const available = item.is_available && stock > 0;
+            const stock = item.inventory ? item.inventory.current_stock : 0;
+            const isOutOfStock = stock <= 0;
+            const available = item.is_available && !isOutOfStock;
+            const isLowStock = available && Boolean(item.inventory?.is_low_stock);
             const isPopular = item.is_featured || item.popularity_score >= 180;
 
             return (
@@ -528,7 +530,7 @@ export default function StudentMenuPage({ activeOrders = [] }) {
                   {!available && (
                     <div className="absolute inset-0 flex items-center justify-center bg-slate-900/60">
                       <span className="rounded-full bg-white px-3.5 py-1 text-xs font-bold text-slate-900">
-                        Currently Unavailable
+                        {!item.is_available ? 'Currently Unavailable' : 'OUT OF STOCK'}
                       </span>
                     </div>
                   )}
@@ -568,6 +570,11 @@ export default function StudentMenuPage({ activeOrders = [] }) {
                         <Clock className="h-3.5 w-3.5" aria-hidden="true" />
                         ~{item.prep_time_minutes}m
                       </span>
+                      {isLowStock && (
+                        <span className="rounded bg-amber-100 px-1.5 py-0.5 font-bold text-amber-900">
+                          Only {stock} left
+                        </span>
+                      )}
                       {item.live_sales_count > 0 ? (
                         <span className="rounded bg-emerald-50 px-1.5 py-0.5 font-semibold text-emerald-700">
                           {item.live_sales_count} live orders
@@ -580,7 +587,9 @@ export default function StudentMenuPage({ activeOrders = [] }) {
                     </div>
 
                     {!available ? (
-                      <span className="text-xs font-semibold text-rose-600">Unavailable</span>
+                      <span className="text-xs font-bold text-rose-600">
+                        {!item.is_available ? 'Unavailable' : 'Out of Stock'}
+                      </span>
                     ) : qty === 0 ? (
                       <button
                         type="button"
@@ -631,7 +640,7 @@ export default function StudentMenuPage({ activeOrders = [] }) {
       >
         {detailItem && (() => {
           const dQty = cartQtyMap[detailItem.id] || 0;
-          const dStock = detailItem.inventory?.current_stock ?? 99;
+          const dStock = detailItem.inventory ? detailItem.inventory.current_stock : 0;
           const dAvail = detailItem.is_available && dStock > 0;
           return (
             <div className="grid gap-5 sm:grid-cols-2">
@@ -664,7 +673,7 @@ export default function StudentMenuPage({ activeOrders = [] }) {
                       Prep ~{detailItem.prep_time_minutes} min
                     </span>
                     <span className={`rounded-lg px-2.5 py-1 font-semibold ${dAvail ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}`}>
-                      {dAvail ? `In Stock (${dStock} left)` : 'Currently Unavailable'}
+                      {dAvail ? `In Stock (${dStock} left)` : (!detailItem.is_available ? 'Currently Unavailable' : 'OUT OF STOCK')}
                     </span>
                   </div>
                 </div>

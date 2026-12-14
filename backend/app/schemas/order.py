@@ -14,6 +14,11 @@ class CartItemInput(BaseModel):
 class OrderCreateRequest(BaseModel):
     items: List[CartItemInput] = Field(min_length=1)
     notes: Optional[str] = Field(default=None, max_length=300)
+    idempotency_key: Optional[str] = Field(default=None, max_length=100)
+
+
+class PaidOrderCancelRequest(BaseModel):
+    reason: str = Field(default="Cancelled by administrator", min_length=3, max_length=255)
 
 
 class OrderItemOut(BaseModel):

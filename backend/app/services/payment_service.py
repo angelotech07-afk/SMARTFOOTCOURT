@@ -8,12 +8,18 @@ from typing import Dict, Any
 
 import razorpay
 from fastapi import HTTPException, status
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.models.enums import OrderStatus, PaymentProvider, PaymentStatus
-from app.models.menu import Inventory
 from app.models.order import Order, OrderStatusHistory, Payment
+from app.services.inventory_service import (
+    _INVENTORY_LOCK,
+    confirm_reservation_for_order,
+    lock_order_row,
+    release_reservation_for_order,
+)
 from app.services.pickup_service import assign_pickup_token_to_order
 from app.services.qr_service import issue_qr_token_for_order
 
@@ -34,15 +40,23 @@ def initiate_payment_for_order(
     if order.student_id != student_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized for this order.")
 
-    if order.status == OrderStatus.CANCELLED:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Cancelled orders cannot be paid.")
+    with _INVENTORY_LOCK:
+        locked_order = lock_order_row(db, order.id)
+        if not locked_order:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found.")
 
-    existing_success = next((p for p in order.payments if p.status == PaymentStatus.SUCCESSFUL), None)
-    if existing_success:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Payment has already been completed for this order.",
-        )
+        if locked_order.status == OrderStatus.CANCELLED:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Cancelled orders cannot be paid.")
+        if locked_order.status == OrderStatus.CANCELLATION_PENDING:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Order cancellation is in progress.")
+
+        existing_success = next((p for p in locked_order.payments if p.status == PaymentStatus.SUCCESSFUL), None)
+        if existing_success:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Payment has already been completed for this order.",
+            )
+        order = locked_order
 
     if idempotency_key:
         existing_idem = db.query(Payment).filter(Payment.idempotency_key == idempotency_key).first()
@@ -163,104 +177,165 @@ def verify_and_confirm_payment(
     if order.student_id != student_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized for this order.")
 
-    payment = (
-        db.query(Payment)
-        .filter(Payment.order_id == order.id, Payment.razorpay_order_id == razorpay_order_id)
-        .first()
-    )
-    if not payment:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Matching payment initiation record not found.")
+    with _INVENTORY_LOCK:
+        locked_order = lock_order_row(db, order.id)
+        if not locked_order:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found.")
 
-    # Duplicate callback idempotency protection
-    if payment.status == PaymentStatus.SUCCESSFUL:
-        if payment.razorpay_payment_id == razorpay_payment_id:
-            return order
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Duplicate payment callback detected: this order is already paid.",
+        dialect = db.bind.dialect.name if db.bind else "sqlite"
+        pq = db.query(Payment).filter(
+            Payment.order_id == locked_order.id,
+            Payment.razorpay_order_id == razorpay_order_id,
         )
+        if dialect == "postgresql":
+            pq = pq.with_for_update()
+        payment = pq.first()
+        if not payment:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Matching payment initiation record not found.")
 
-    # Check if razorpay_payment_id was already used elsewhere
-    duplicate_pid = (
-        db.query(Payment)
-        .filter(Payment.razorpay_payment_id == razorpay_payment_id, Payment.id != payment.id)
-        .first()
-    )
-    if duplicate_pid:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Duplicate payment ID rejected.")
-
-    if payment.provider == PaymentProvider.SIMULATED_ACADEMIC:
-        if simulate_outcome in ("failed", "cancelled"):
-            payment.status = PaymentStatus.FAILED
-            payment.failure_reason = f"Simulated payment {simulate_outcome} by test workflow."
-            order.status = OrderStatus.CANCELLED
-            db.add(
-                OrderStatusHistory(
-                    order_id=order.id,
-                    from_status=OrderStatus.AWAITING_PAYMENT.value,
-                    to_status=OrderStatus.CANCELLED.value,
-                    changed_by_user_id=student_id,
-                    note=payment.failure_reason,
-                )
+        # Duplicate callback idempotency protection
+        if payment.status == PaymentStatus.SUCCESSFUL:
+            if payment.razorpay_payment_id == razorpay_payment_id:
+                return locked_order
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Duplicate payment callback detected: this order is already paid.",
             )
-            db.commit()
-            raise HTTPException(status_code=status.HTTP_402_PAYMENT_REQUIRED, detail=payment.failure_reason)
 
-        expected_sig = _compute_hmac_signature(razorpay_order_id, razorpay_payment_id, settings.SECRET_KEY)
-        if not hmac.compare_digest(expected_sig, razorpay_signature):
-            payment.status = PaymentStatus.FAILED
-            payment.failure_reason = "Invalid simulated payment HMAC signature."
-            db.commit()
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=payment.failure_reason)
-    else:
-        try:
-            client = razorpay.Client(auth=(settings.RAZORPAY_KEY_ID, settings.RAZORPAY_KEY_SECRET))
-            client.utility.verify_payment_signature(
-                {
-                    "razorpay_order_id": razorpay_order_id,
-                    "razorpay_payment_id": razorpay_payment_id,
-                    "razorpay_signature": razorpay_signature,
-                }
+        # Reject payment callbacks on already-cancelled orders
+        if locked_order.status == OrderStatus.CANCELLED:
+            if payment.status == PaymentStatus.PENDING:
+                payment.status = PaymentStatus.FAILED
+                payment.failure_reason = "Payment rejected: order was already cancelled."
+                db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Payment rejected: order has already been cancelled.",
             )
-        except Exception:
-            payment.status = PaymentStatus.FAILED
-            payment.failure_reason = "Razorpay backend signature verification failed."
-            db.commit()
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=payment.failure_reason)
 
-    # Atomic confirmation: mark payment Successful, decrement inventory, confirm order, issue QR
-    now = datetime.now(timezone.utc)
-    payment.status = PaymentStatus.SUCCESSFUL
-    payment.razorpay_payment_id = razorpay_payment_id
-    payment.razorpay_signature = razorpay_signature
-
-    for item in order.items:
-        inv = db.query(Inventory).filter(Inventory.food_item_id == item.food_item_id).first()
-        if inv:
-            if inv.current_stock < item.quantity:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail=f"Insufficient stock for '{item.item_name_snapshot}'.",
-                )
-            inv.current_stock -= item.quantity
-
-    prev_status = order.status.value
-    order.status = OrderStatus.PAID
-    order.confirmed_at = now
-    issue_qr_token_for_order(db, order)
-    pickup_token, pickup_lane = assign_pickup_token_to_order(db, order)
-    db.add(
-        OrderStatusHistory(
-            order_id=order.id,
-            from_status=prev_status,
-            to_status=OrderStatus.PAID.value,
-            changed_by_user_id=student_id,
-            note=f"Payment verified ({payment.provider.value}); assigned Token {pickup_token} -> Rack {pickup_lane}",
+        # Check if razorpay_payment_id was already used elsewhere
+        duplicate_pid = (
+            db.query(Payment)
+            .filter(Payment.razorpay_payment_id == razorpay_payment_id, Payment.id != payment.id)
+            .first()
         )
-    )
-    db.commit()
-    db.refresh(order)
-    return order
+        if duplicate_pid:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Duplicate payment ID rejected.")
+
+        if payment.provider == PaymentProvider.SIMULATED_ACADEMIC:
+            if simulate_outcome in ("failed", "cancelled"):
+                now = datetime.now(timezone.utc)
+                prev_status = locked_order.status.value
+                upd = db.execute(
+                    text(
+                        "UPDATE orders SET status = :cancelled, updated_at = :now "
+                        "WHERE id = :oid AND status = :awaiting"
+                    ),
+                    {
+                        "cancelled": OrderStatus.CANCELLED.value,
+                        "now": now,
+                        "oid": locked_order.id,
+                        "awaiting": OrderStatus.AWAITING_PAYMENT.value,
+                    },
+                )
+                if upd.rowcount == 0:
+                    db.rollback()
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Order state changed concurrently during payment failure.",
+                    )
+                payment.status = PaymentStatus.FAILED
+                payment.failure_reason = f"Simulated payment {simulate_outcome} by test workflow."
+                release_reservation_for_order(
+                    db,
+                    order=locked_order,
+                    reason=payment.failure_reason,
+                    performed_by_user_id=student_id,
+                )
+                db.add(
+                    OrderStatusHistory(
+                        order_id=locked_order.id,
+                        from_status=prev_status,
+                        to_status=OrderStatus.CANCELLED.value,
+                        changed_by_user_id=student_id,
+                        note=payment.failure_reason,
+                    )
+                )
+                db.commit()
+                raise HTTPException(status_code=status.HTTP_402_PAYMENT_REQUIRED, detail=payment.failure_reason)
+
+            expected_sig = _compute_hmac_signature(razorpay_order_id, razorpay_payment_id, settings.SECRET_KEY)
+            if not hmac.compare_digest(expected_sig, razorpay_signature):
+                payment.status = PaymentStatus.FAILED
+                payment.failure_reason = "Invalid simulated payment HMAC signature."
+                db.commit()
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=payment.failure_reason)
+        else:
+            try:
+                client = razorpay.Client(auth=(settings.RAZORPAY_KEY_ID, settings.RAZORPAY_KEY_SECRET))
+                client.utility.verify_payment_signature(
+                    {
+                        "razorpay_order_id": razorpay_order_id,
+                        "razorpay_payment_id": razorpay_payment_id,
+                        "razorpay_signature": razorpay_signature,
+                    }
+                )
+            except Exception:
+                payment.status = PaymentStatus.FAILED
+                payment.failure_reason = "Razorpay backend signature verification failed."
+                db.commit()
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=payment.failure_reason)
+
+        if locked_order.status != OrderStatus.AWAITING_PAYMENT:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Order in status '{locked_order.status.value}' cannot be confirmed.",
+            )
+
+        # Atomic confirmation: confirm reservation first, then conditionally transition Order -> Paid
+        now = datetime.now(timezone.utc)
+        confirm_reservation_for_order(db, order=locked_order, student_user_id=student_id)
+
+        upd = db.execute(
+            text(
+                "UPDATE orders SET status = :paid, confirmed_at = :now, updated_at = :now "
+                "WHERE id = :oid AND status = :awaiting"
+            ),
+            {
+                "paid": OrderStatus.PAID.value,
+                "now": now,
+                "oid": locked_order.id,
+                "awaiting": OrderStatus.AWAITING_PAYMENT.value,
+            },
+        )
+        if upd.rowcount == 0:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Order state changed concurrently before payment confirmation could commit.",
+            )
+
+        db.expire(locked_order)
+        locked_order = db.get(Order, locked_order.id)
+
+        payment.status = PaymentStatus.SUCCESSFUL
+        payment.razorpay_payment_id = razorpay_payment_id
+        payment.razorpay_signature = razorpay_signature
+
+        issue_qr_token_for_order(db, locked_order)
+        pickup_token, pickup_lane = assign_pickup_token_to_order(db, locked_order)
+        db.add(
+            OrderStatusHistory(
+                order_id=locked_order.id,
+                from_status=OrderStatus.AWAITING_PAYMENT.value,
+                to_status=OrderStatus.PAID.value,
+                changed_by_user_id=student_id,
+                note=f"Payment verified ({payment.provider.value}); assigned Token {pickup_token} -> Rack {pickup_lane}",
+            )
+        )
+        db.commit()
+        db.expire_all()
+        return db.get(Order, locked_order.id)
 
 
 def record_payment_failure(
@@ -273,38 +348,71 @@ def record_payment_failure(
     if order.student_id != student_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized for this order.")
 
-    if order.status not in (OrderStatus.AWAITING_PAYMENT, OrderStatus.CANCELLED):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Cannot mark an already confirmed order as payment-failed.",
-        )
+    with _INVENTORY_LOCK:
+        locked_order = lock_order_row(db, order.id)
+        if not locked_order:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found.")
 
-    payment = None
-    if razorpay_order_id:
-        payment = (
-            db.query(Payment)
-            .filter(Payment.order_id == order.id, Payment.razorpay_order_id == razorpay_order_id)
-            .first()
-        )
-    if not payment and order.payments:
-        payment = order.payments[-1]
-
-    if payment and payment.status != PaymentStatus.SUCCESSFUL:
-        payment.status = PaymentStatus.FAILED
-        payment.failure_reason = reason[:255]
-
-    if order.status != OrderStatus.CANCELLED:
-        prev = order.status.value
-        order.status = OrderStatus.CANCELLED
-        db.add(
-            OrderStatusHistory(
-                order_id=order.id,
-                from_status=prev,
-                to_status=OrderStatus.CANCELLED.value,
-                changed_by_user_id=student_id,
-                note=f"Payment failed/cancelled: {reason[:180]}",
+        if locked_order.status not in (OrderStatus.AWAITING_PAYMENT, OrderStatus.CANCELLED):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Cannot mark an already confirmed order as payment-failed.",
             )
-        )
-    db.commit()
-    db.refresh(order)
-    return order
+
+        payment = None
+        if razorpay_order_id:
+            payment = (
+                db.query(Payment)
+                .filter(Payment.order_id == locked_order.id, Payment.razorpay_order_id == razorpay_order_id)
+                .first()
+            )
+        if not payment and locked_order.payments:
+            payment = locked_order.payments[-1]
+
+        if payment and payment.status != PaymentStatus.SUCCESSFUL:
+            payment.status = PaymentStatus.FAILED
+            payment.failure_reason = reason[:255]
+
+        if locked_order.status == OrderStatus.AWAITING_PAYMENT:
+            now = datetime.now(timezone.utc)
+            upd = db.execute(
+                text(
+                    "UPDATE orders SET status = :cancelled, updated_at = :now "
+                    "WHERE id = :oid AND status = :awaiting"
+                ),
+                {
+                    "cancelled": OrderStatus.CANCELLED.value,
+                    "now": now,
+                    "oid": locked_order.id,
+                    "awaiting": OrderStatus.AWAITING_PAYMENT.value,
+                },
+            )
+            if upd.rowcount == 1:
+                release_reservation_for_order(
+                    db,
+                    order=locked_order,
+                    reason=f"Payment failed/cancelled: {reason[:100]}",
+                    performed_by_user_id=student_id,
+                )
+                db.add(
+                    OrderStatusHistory(
+                        order_id=locked_order.id,
+                        from_status=OrderStatus.AWAITING_PAYMENT.value,
+                        to_status=OrderStatus.CANCELLED.value,
+                        changed_by_user_id=student_id,
+                        note=f"Payment failed/cancelled: {reason[:180]}",
+                    )
+                )
+            else:
+                db.rollback()
+                reloaded = lock_order_row(db, order.id)
+                if not reloaded or reloaded.status != OrderStatus.CANCELLED:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Cannot mark an already confirmed order as payment-failed.",
+                    )
+                return reloaded
+
+        db.commit()
+        db.expire_all()
+        return db.get(Order, locked_order.id)

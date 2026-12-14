@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../../services/api';
 import { useToast } from '../../context/ToastContext';
-import { COLLECTED_STATUSES, StatusBadge } from '../../components/StatusStepper';
+import { COLLECTABLE_STATUSES, COLLECTED_STATUSES, StatusBadge } from '../../components/StatusStepper';
 import { useOrderWebSocket } from '../../hooks/useOrderWebSocket';
+import NativeDialog from '../../components/NativeDialog';
 
 export default function AdminTransactionsPage() {
   const { showToast } = useToast();
@@ -11,6 +12,9 @@ export default function AdminTransactionsPage() {
   const [orders, setOrders] = useState([]);
   const [transactions, setTransactions] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [cancelTarget, setCancelTarget] = useState(null);
+  const [cancelReason, setCancelReason] = useState('Item unavailable / student requested cancellation');
+  const [cancelling, setCancelling] = useState(false);
 
   const fetchAdminData = useCallback(async () => {
     try {
@@ -46,6 +50,27 @@ export default function AdminTransactionsPage() {
   );
 
   useOrderWebSocket('staff', handleWsEvent, true);
+
+  const handleConfirmCancelOrder = async (e) => {
+    e.preventDefault();
+    if (!cancelTarget || cancelling) return;
+    setCancelling(true);
+    try {
+      await api.post(`/api/admin/orders/${cancelTarget.id}/cancel`, {
+        reason: cancelReason.trim() || 'Cancelled by administrator',
+      });
+      showToast(`Order ${cancelTarget.order_number} cancelled and stock restored.`, {
+        type: 'success',
+        title: 'Order Cancelled',
+      });
+      setCancelTarget(null);
+      await fetchAdminData();
+    } catch (err) {
+      showToast(err.message, { type: 'error', title: 'Cancellation Failed' });
+    } finally {
+      setCancelling(false);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -98,41 +123,61 @@ export default function AdminTransactionsPage() {
                   <th scope="col" className="px-4 py-3">Status</th>
                   <th scope="col" className="px-4 py-3">Token</th>
                   <th scope="col" className="px-4 py-3 text-right">Total</th>
+                  <th scope="col" className="px-4 py-3 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {orders.map((o) => (
-                  <tr key={o.id} className="hover:bg-slate-50/70">
-                    <td className="px-4 py-3 font-mono text-xs font-bold text-slate-900">
-                      {o.order_number}
-                      {o.is_sample_data && (
-                        <span className="ml-1.5 rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700">
-                          SAMPLE
-                        </span>
-                      )}
-                    </td>
-                    <td className="px-4 py-3 text-xs text-slate-700">{o.student_name}</td>
-                    <td className="px-4 py-3 text-xs text-slate-600">
-                      {o.items.map((i) => `${i.quantity}× ${i.item_name_snapshot}`).join(', ')}
-                    </td>
-                    <td className="px-4 py-3">
-                      <StatusBadge status={o.status} />
-                      {COLLECTED_STATUSES.includes(o.status) && o.collected_at && (
-                        <p className="mt-1 text-[11px] text-slate-500">
-                          {o.collected_by_name || o.collection_confirmation_source || 'STAFF'} •{' '}
-                          {new Date(o.collected_at).toLocaleTimeString([], {
-                            hour: '2-digit',
-                            minute: '2-digit',
-                          })}
-                        </p>
-                      )}
-                    </td>
-                    <td className="px-4 py-3 font-mono text-xs text-slate-600">
-                      {o.pickup_token ? `${o.pickup_token}${o.pickup_lane ? ` (Rack ${o.pickup_lane})` : ''}` : o.qr_token?.token_code || '—'}
-                    </td>
-                    <td className="px-4 py-3 text-right font-bold text-slate-900">₹{Number(o.total_amount).toFixed(2)}</td>
-                  </tr>
-                ))}
+                {orders.map((o) => {
+                  const canAdminCancel = !o.is_sample_data && COLLECTABLE_STATUSES.includes(o.status) && !o.collected_at;
+                  return (
+                    <tr key={o.id} className="hover:bg-slate-50/70">
+                      <td className="px-4 py-3 font-mono text-xs font-bold text-slate-900">
+                        {o.order_number}
+                        {o.is_sample_data && (
+                          <span className="ml-1.5 rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700">
+                            SAMPLE
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-xs text-slate-700">{o.student_name}</td>
+                      <td className="px-4 py-3 text-xs text-slate-600">
+                        {o.items.map((i) => `${i.quantity}× ${i.item_name_snapshot}`).join(', ')}
+                      </td>
+                      <td className="px-4 py-3">
+                        <StatusBadge status={o.status} />
+                        {COLLECTED_STATUSES.includes(o.status) && o.collected_at && (
+                          <p className="mt-1 text-[11px] text-slate-500">
+                            {o.collected_by_name || o.collection_confirmation_source || 'STAFF'} •{' '}
+                            {new Date(o.collected_at).toLocaleTimeString([], {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </p>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 font-mono text-xs text-slate-600">
+                        {o.pickup_token ? `${o.pickup_token}${o.pickup_lane ? ` (Rack ${o.pickup_lane})` : ''}` : o.qr_token?.token_code || '—'}
+                      </td>
+                      <td className="px-4 py-3 text-right font-bold text-slate-900">₹{Number(o.total_amount).toFixed(2)}</td>
+                      <td className="px-4 py-3 text-right">
+                        {canAdminCancel ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCancelTarget(o);
+                              setCancelReason('Admin approved cancellation');
+                            }}
+                            className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-100"
+                          >
+                            Cancel &amp; Restore Stock
+                          </button>
+                        ) : (
+                          <span className="text-xs text-slate-400">—</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -175,6 +220,51 @@ export default function AdminTransactionsPage() {
           </div>
         )}
       </div>
+
+      <NativeDialog
+        open={Boolean(cancelTarget)}
+        onClose={() => { if (!cancelling) setCancelTarget(null); }}
+        title={cancelTarget ? `Cancel Paid Order — ${cancelTarget.order_number}` : 'Cancel Paid Order'}
+      >
+        {cancelTarget && (
+          <form onSubmit={handleConfirmCancelOrder} className="space-y-4">
+            <p className="text-xs leading-relaxed text-slate-600">
+              Cancelling this uncollected paid order will expire its QR pickup token, restore ordered stock back to inventory once, and process reversal only according to its payment provider rules (simulated orders are marked reversed with no real money transferred).
+            </p>
+            <div>
+              <label htmlFor="adm-cancel-reason" className="mb-1 block text-xs font-semibold text-slate-700">
+                Cancellation Reason
+              </label>
+              <input
+                id="adm-cancel-reason"
+                type="text"
+                required
+                minLength={3}
+                value={cancelReason}
+                onChange={(e) => setCancelReason(e.target.value)}
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={cancelling}
+                onClick={() => setCancelTarget(null)}
+                className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold text-slate-700"
+              >
+                Keep Order
+              </button>
+              <button
+                type="submit"
+                disabled={cancelling}
+                className="rounded-xl bg-rose-600 px-4 py-2 text-xs font-bold text-white hover:bg-rose-700 disabled:opacity-60"
+              >
+                {cancelling ? 'Cancelling...' : 'Confirm Cancel & Restore Stock'}
+              </button>
+            </div>
+          </form>
+        )}
+      </NativeDialog>
     </div>
   );
 }

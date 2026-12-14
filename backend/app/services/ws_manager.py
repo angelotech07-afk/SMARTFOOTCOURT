@@ -9,6 +9,7 @@ class OrderWebSocketManager:
         self.student_connections: Dict[int, Set[WebSocket]] = {}
         self.staff_connections: Set[WebSocket] = set()
         self.display_connections: Set[WebSocket] = set()
+        self.inventory_connections: Set[WebSocket] = set()
 
     async def connect_student(self, student_id: int, websocket: WebSocket) -> None:
         await websocket.accept()
@@ -34,6 +35,13 @@ class OrderWebSocketManager:
 
     def disconnect_display(self, websocket: WebSocket) -> None:
         self.display_connections.discard(websocket)
+
+    async def connect_inventory(self, websocket: WebSocket) -> None:
+        await websocket.accept()
+        self.inventory_connections.add(websocket)
+
+    def disconnect_inventory(self, websocket: WebSocket) -> None:
+        self.inventory_connections.discard(websocket)
 
     async def broadcast_display_board(self, board_data: Dict[str, Any]) -> None:
         payload = {"event": "display_board_updated", "board": board_data}
@@ -86,6 +94,14 @@ class OrderWebSocketManager:
         }
         await self.send_to_student(student_id, message)
         await self.broadcast_to_staff(message)
+
+    async def broadcast_inventory_event(self, event_type: str, alerts_summary: Dict[str, Any]) -> None:
+        payload = {"event": event_type, "alerts": alerts_summary}
+        for ws in list(self.inventory_connections):
+            try:
+                await ws.send_json(payload)
+            except Exception:
+                self.disconnect_inventory(ws)
 
 
 ws_manager = OrderWebSocketManager()

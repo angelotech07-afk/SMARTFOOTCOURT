@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { AlertTriangle, CheckCircle2, CreditCard, Minus, Plus, ShieldCheck, ShoppingBag, Trash2, XCircle } from 'lucide-react';
 import { api } from '../../services/api';
@@ -19,15 +19,20 @@ export default function StudentCartCheckoutPage({ onOrderUpdated }) {
   const [paymentSession, setPaymentSession] = useState(null);
   const [processingPay, setProcessingPay] = useState(false);
   const [confirmedOrder, setConfirmedOrder] = useState(null);
+  const checkoutKeyRef = useRef(null);
 
   const handleProceedToPayment = async (e) => {
     e.preventDefault();
-    if (items.length === 0) return;
+    if (items.length === 0 || creating) return;
     setCreating(true);
     try {
+      if (!checkoutKeyRef.current) {
+        checkoutKeyRef.current = `ord_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+      }
       const order = await api.post('/api/orders', {
         items: items.map((i) => ({ food_item_id: i.id, quantity: i.quantity })),
         notes: notes.trim() || null,
+        idempotency_key: checkoutKeyRef.current,
       });
 
       const idempotencyKey = `idem_${order.id}_${Date.now()}`;
@@ -38,6 +43,7 @@ export default function StudentCartCheckoutPage({ onOrderUpdated }) {
 
       setPaymentSession({ order, init });
     } catch (err) {
+      checkoutKeyRef.current = null;
       showToast(err.message, { type: 'error', title: 'Checkout Failed' });
     } finally {
       setCreating(false);
@@ -57,6 +63,7 @@ export default function StudentCartCheckoutPage({ onOrderUpdated }) {
           reason: 'Student cancelled payment before completion.',
         });
         showToast('Payment cancelled. Order was not confirmed.', { type: 'error', title: 'Payment Cancelled' });
+        checkoutKeyRef.current = null;
         setPaymentSession(null);
         await onOrderUpdated?.();
         return;
@@ -77,6 +84,7 @@ export default function StudentCartCheckoutPage({ onOrderUpdated }) {
             title: 'Payment Failed',
           });
         }
+        checkoutKeyRef.current = null;
         setPaymentSession(null);
         await onOrderUpdated?.();
         return;
@@ -92,6 +100,7 @@ export default function StudentCartCheckoutPage({ onOrderUpdated }) {
         simulate_outcome: 'success',
       });
 
+      checkoutKeyRef.current = null;
       clearCart();
       setPaymentSession(null);
       setConfirmedOrder(confirmed);
@@ -104,6 +113,11 @@ export default function StudentCartCheckoutPage({ onOrderUpdated }) {
         }
       );
     } catch (err) {
+      if (err.status === 409 || err.status === 400 || /expired|timeout|cancelled/i.test(err.message || '')) {
+        checkoutKeyRef.current = null;
+        setPaymentSession(null);
+        await onOrderUpdated?.();
+      }
       showToast(err.message, { type: 'error', title: 'Verification Error' });
     } finally {
       setProcessingPay(false);

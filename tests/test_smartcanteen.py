@@ -16,6 +16,9 @@ os.environ["USE_SQLITE_FALLBACK"] = "true"
 os.environ["SQLITE_FALLBACK_URL"] = f"sqlite:///{TEST_DB_FILE.as_posix()}"
 os.environ["RAZORPAY_KEY_ID"] = ""
 os.environ["RAZORPAY_KEY_SECRET"] = ""
+TEST_ML_DIR = Path(tempfile.gettempdir()) / "smartcanteen_test_ml"
+TEST_ML_DIR.mkdir(parents=True, exist_ok=True)
+os.environ["ML_MODELS_DIR"] = str(TEST_ML_DIR)
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 BACKEND_DIR = ROOT_DIR / "backend"
@@ -1158,6 +1161,811 @@ def test_student_paid_order_collected_confirmation_and_qr_expiry():
 
     assert sum(1 for r in results if r.status_code == 200 and r.json()["status"] == "Completed") == 1
     assert sum(1 for r in results if r.status_code == 409) == 1
+
+
+def test_inventory_rbac_restock_alerts_reservations_cancellations_and_concurrency():
+    from concurrent.futures import ThreadPoolExecutor
+    from app.database.session import SessionLocal
+    from app.models.menu import Inventory, StockReservation
+
+    stu_token = _login("student@smartcanteen.edu", "Student@123")
+    priya_token = _login("priya@smartcanteen.edu", "Student@123")
+    staff_token = _login("staff@smartcanteen.edu", "Staff@123")
+    admin_token = _login("admin@smartcanteen.edu", "Admin@123")
+
+    cats = client.get("/api/menu/categories").json()
+    snacks_cat = next(c for c in cats if c["name"] == "Snacks & Street Food")
+
+    # 1. Admin creates a food item with initial stock, threshold, and unit
+    create_res = client.post(
+        "/api/menu/items",
+        headers=_headers(admin_token),
+        json={
+            "category_id": snacks_cat["id"],
+            "subcategory": "Audit Snacks",
+            "name": "Inventory Audit Cutlet",
+            "description": "Crispy vegetable cutlet for inventory tests",
+            "price": "25.00",
+            "prep_time_minutes": 6,
+            "is_available": True,
+            "food_type": "VEG",
+            "initial_stock": 12,
+            "daily_prepared_qty": 12,
+            "low_stock_threshold": 5,
+            "unit": "pieces",
+        },
+    )
+    assert create_res.status_code == 201, create_res.text
+    created = create_res.json()
+    fid = created["id"]
+    assert created["inventory"]["current_stock"] == 12
+    assert created["inventory"]["reserved_stock"] == 0
+    assert created["inventory"]["low_stock_threshold"] == 5
+    assert created["inventory"]["unit"] == "pieces"
+    assert created["inventory"]["stock_status"] == "IN_STOCK"
+
+    # Second item for rollback & multi-item validation tests
+    item2_res = client.post(
+        "/api/menu/items",
+        headers=_headers(admin_token),
+        json={
+            "category_id": snacks_cat["id"],
+            "name": "Inventory Audit Roll",
+            "price": "35.00",
+            "initial_stock": 2,
+            "daily_prepared_qty": 2,
+            "low_stock_threshold": 2,
+            "unit": "rolls",
+        },
+    )
+    assert item2_res.status_code == 201, item2_res.text
+    fid2 = item2_res.json()["id"]
+
+    # 3 & 4. RBAC: Student blocked from inventory/menu mutations; Staff blocked from menu CRUD & admin settings
+    assert client.get("/api/inventory", headers=_headers(stu_token)).status_code == 403
+    assert client.get("/api/inventory/alerts", headers=_headers(stu_token)).status_code == 403
+    assert client.get("/api/inventory/movements", headers=_headers(stu_token)).status_code == 403
+    assert client.post(f"/api/inventory/{fid}/restock", headers=_headers(stu_token), json={"quantity": 5, "reason": "Hack"}).status_code == 403
+    assert client.patch(f"/api/inventory/{fid}/availability", headers=_headers(stu_token), json={"is_available": False}).status_code == 403
+    assert client.patch(f"/api/inventory/{fid}/settings", headers=_headers(stu_token), json={"low_stock_threshold": 1}).status_code == 403
+    assert client.post("/api/menu/items", headers=_headers(stu_token), json={"category_id": snacks_cat["id"], "name": "StuItem", "price": "10.00"}).status_code == 403
+
+    assert client.post("/api/menu/items", headers=_headers(staff_token), json={"category_id": snacks_cat["id"], "name": "StaffItem", "price": "10.00"}).status_code == 403
+    assert client.put(f"/api/menu/items/{fid}", headers=_headers(staff_token), json={"price": "99.00"}).status_code == 403
+    assert client.delete(f"/api/menu/items/{fid}", headers=_headers(staff_token)).status_code == 403
+    assert client.patch(f"/api/inventory/{fid}/settings", headers=_headers(staff_token), json={"low_stock_threshold": 1}).status_code == 403
+
+    # 2 & 5. Staff & Admin additive restocking correctly increases current_stock and logs StockMovement
+    staff_restock = client.post(
+        f"/api/inventory/{fid}/restock",
+        headers=_headers(staff_token),
+        json={"quantity": 8, "reason": "New Batch", "update_daily_prepared": True, "notes": "Fresh morning tray"},
+    )
+    assert staff_restock.status_code == 200, staff_restock.text
+    assert staff_restock.json()["current_stock"] == 20
+    assert staff_restock.json()["daily_prepared_qty"] == 20
+
+    admin_restock = client.post(
+        f"/api/inventory/{fid}/restock",
+        headers=_headers(admin_token),
+        json={"quantity": 5, "reason": "Additional Preparation", "update_daily_prepared": False},
+    )
+    assert admin_restock.status_code == 200
+    assert admin_restock.json()["current_stock"] == 25
+    assert admin_restock.json()["daily_prepared_qty"] == 20
+
+    # Invalid restock quantity rejected
+    assert client.post(f"/api/inventory/{fid}/restock", headers=_headers(staff_token), json={"quantity": 0, "reason": "Zero"}).status_code == 422
+
+    # Staff can mark item temporarily unavailable & restore it
+    assert client.patch(f"/api/inventory/{fid}/availability", headers=_headers(staff_token), json={"is_available": False}).json()["is_available"] is False
+    assert client.post("/api/orders", headers=_headers(stu_token), json={"items": [{"food_item_id": fid, "quantity": 1}]}).status_code == 400
+    assert client.patch(f"/api/inventory/{fid}/availability", headers=_headers(staff_token), json={"is_available": True}).json()["is_available"] is True
+
+    # Admin updates threshold & unit via settings
+    settings_upd = client.patch(
+        f"/api/inventory/{fid}/settings",
+        headers=_headers(admin_token),
+        json={"low_stock_threshold": 6, "unit": "plates"},
+    )
+    assert settings_upd.status_code == 200
+    assert settings_upd.json()["low_stock_threshold"] == 6
+    assert settings_upd.json()["unit"] == "plates"
+
+    # 8. Orders cannot exceed available stock + atomic rollback if any item in multi-item order fails
+    too_many = client.post(
+        "/api/orders",
+        headers=_headers(stu_token),
+        json={
+            "items": [
+                {"food_item_id": fid, "quantity": 4},
+                {"food_item_id": fid2, "quantity": 5},  # exceeds fid2 stock (2)
+            ]
+        },
+    )
+    assert too_many.status_code == 400
+    # Verify fid stock was NOT partially deducted on rollback (stays 25)
+    inv_after_fail = next(i for i in client.get("/api/inventory", headers=_headers(staff_token)).json() if i["food_item_id"] == fid)
+    assert inv_after_fail["current_stock"] == 25
+    assert inv_after_fail["reserved_stock"] == 0
+
+    # 9. Order placement reserves stock; idempotency_key prevents duplicate reservations; payment confirms once
+    idem_key = f"test-idem-{fid}-1"
+    ord_r1 = client.post(
+        "/api/orders",
+        headers=_headers(stu_token),
+        json={"items": [{"food_item_id": fid, "quantity": 20}], "idempotency_key": idem_key},
+    )
+    assert ord_r1.status_code == 201, ord_r1.text
+    ord_r2 = client.post(
+        "/api/orders",
+        headers=_headers(stu_token),
+        json={"items": [{"food_item_id": fid, "quantity": 20}], "idempotency_key": idem_key},
+    )
+    assert ord_r2.status_code == 201
+    assert ord_r2.json()["id"] == ord_r1.json()["id"]
+
+    # After reserving 20 of 25: current_stock == 5 <= threshold 6 -> LOW_STOCK alert active!
+    inv_mid = next(i for i in client.get("/api/inventory", headers=_headers(staff_token)).json() if i["food_item_id"] == fid)
+    assert inv_mid["current_stock"] == 5
+    assert inv_mid["reserved_stock"] == 20
+    assert inv_mid["is_low_stock"] is True
+    assert inv_mid["stock_status"] == "LOW_STOCK"
+
+    # 6. Low-stock alert detection in /api/inventory/alerts
+    alerts_low = client.get("/api/inventory/alerts", headers=_headers(staff_token)).json()
+    assert any(it["food_item_id"] == fid and it["current_stock"] == 5 for it in alerts_low["low_stock_items"])
+
+    # Pay order -> confirms reservation (reserved_stock -> 0, current_stock stays 5)
+    init_ok = client.post("/api/payments/initiate", headers=_headers(stu_token), json={"order_id": ord_r1.json()["id"]}).json()
+    pid, sig = init_ok["simulation_signature_preview"].split("|", 1)
+    ver_ok = client.post(
+        "/api/payments/verify",
+        headers=_headers(stu_token),
+        json={
+            "order_id": ord_r1.json()["id"],
+            "razorpay_order_id": init_ok["razorpay_order_id"],
+            "razorpay_payment_id": pid,
+            "razorpay_signature": sig,
+        },
+    )
+    assert ver_ok.status_code == 200, ver_ok.text
+    # Retry identical verify callback -> idempotent return, NO double deduction
+    ver_retry = client.post(
+        "/api/payments/verify",
+        headers=_headers(stu_token),
+        json={
+            "order_id": ord_r1.json()["id"],
+            "razorpay_order_id": init_ok["razorpay_order_id"],
+            "razorpay_payment_id": pid,
+            "razorpay_signature": sig,
+        },
+    )
+    assert ver_retry.status_code == 200
+
+    inv_paid = next(i for i in client.get("/api/inventory", headers=_headers(staff_token)).json() if i["food_item_id"] == fid)
+    assert inv_paid["current_stock"] == 5
+    assert inv_paid["reserved_stock"] == 0
+
+    with SessionLocal() as db:
+        res_row = db.query(StockReservation).filter(StockReservation.order_id == ord_r1.json()["id"]).first()
+        assert res_row.status.value == "CONSUMED"
+
+    # 10. Failed payment releases reservation
+    fail_ord = client.post("/api/orders", headers=_headers(stu_token), json={"items": [{"food_item_id": fid, "quantity": 3}]}).json()
+    assert next(i for i in client.get("/api/inventory", headers=_headers(staff_token)).json() if i["food_item_id"] == fid)["current_stock"] == 2
+    fail_init = client.post("/api/payments/initiate", headers=_headers(stu_token), json={"order_id": fail_ord["id"]}).json()
+    fail_ver = client.post(
+        "/api/payments/verify",
+        headers=_headers(stu_token),
+        json={
+            "order_id": fail_ord["id"],
+            "razorpay_order_id": fail_init["razorpay_order_id"],
+            "razorpay_payment_id": "sim_fail_1",
+            "razorpay_signature": "bad",
+            "simulate_outcome": "failed",
+        },
+    )
+    assert fail_ver.status_code == 402
+    # Calling /payments/fail afterward must NOT release twice
+    client.post("/api/payments/fail", headers=_headers(stu_token), json={"order_id": fail_ord["id"], "reason": "Dup fail"})
+    inv_after_fail_pay = next(i for i in client.get("/api/inventory", headers=_headers(staff_token)).json() if i["food_item_id"] == fid)
+    assert inv_after_fail_pay["current_stock"] == 5
+    assert inv_after_fail_pay["reserved_stock"] == 0
+
+    # 11. Unpaid cancellation releases reservation exactly once
+    unpaid_cancel_ord = client.post("/api/orders", headers=_headers(stu_token), json={"items": [{"food_item_id": fid, "quantity": 2}]}).json()
+    assert next(i for i in client.get("/api/inventory", headers=_headers(staff_token)).json() if i["food_item_id"] == fid)["current_stock"] == 3
+    assert client.post(f"/api/orders/{unpaid_cancel_ord['id']}/cancel", headers=_headers(stu_token)).status_code == 200
+    assert client.post(f"/api/orders/{unpaid_cancel_ord['id']}/cancel", headers=_headers(stu_token)).status_code == 400
+    inv_after_cancel = next(i for i in client.get("/api/inventory", headers=_headers(staff_token)).json() if i["food_item_id"] == fid)
+    assert inv_after_cancel["current_stock"] == 5
+    assert inv_after_cancel["reserved_stock"] == 0
+
+    # 12. Eligible paid cancellation restores stock exactly once (Admin only, expires QR, honest simulated status)
+    assert client.post(f"/api/admin/orders/{ord_r1.json()['id']}/cancel", headers=_headers(stu_token), json={"reason": "Test"}).status_code == 403
+    assert client.post(f"/api/admin/orders/{ord_r1.json()['id']}/cancel", headers=_headers(staff_token), json={"reason": "Test"}).status_code == 403
+
+    paid_cancel = client.post(
+        f"/api/admin/orders/{ord_r1.json()['id']}/cancel",
+        headers=_headers(admin_token),
+        json={"reason": "Kitchen batch recalled"},
+    )
+    assert paid_cancel.status_code == 200, paid_cancel.text
+    assert paid_cancel.json()["status"] == "Cancelled"
+    assert paid_cancel.json()["payments"][0]["status"] == "Refunded"
+    # Duplicate paid cancellation rejected -> stock restored only once (5 + 20 = 25)
+    assert client.post(f"/api/admin/orders/{ord_r1.json()['id']}/cancel", headers=_headers(admin_token), json={"reason": "Dup"}).status_code == 409
+    assert next(i for i in client.get("/api/inventory", headers=_headers(staff_token)).json() if i["food_item_id"] == fid)["current_stock"] == 25
+    # Cancelled order's QR code is expired/rejected
+    assert client.post(
+        "/api/staff/qr/verify",
+        headers=_headers(staff_token),
+        json={"token_code": ver_ok.json()["qr_token"]["token_code"], "mark_completed": True},
+    ).json()["valid"] is False
+
+    # Restocking clears alert cleanly
+    alerts_cleared = client.get("/api/inventory/alerts", headers=_headers(staff_token)).json()
+    assert not any(it["food_item_id"] == fid for it in alerts_cleared["low_stock_items"])
+
+    # 7. Out-of-stock blocking (drain fid2 stock of 2 -> 0)
+    drain_ord = client.post("/api/orders", headers=_headers(stu_token), json={"items": [{"food_item_id": fid2, "quantity": 2}]}).json()
+    init_d = client.post("/api/payments/initiate", headers=_headers(stu_token), json={"order_id": drain_ord["id"]}).json()
+    dpid, dsig = init_d["simulation_signature_preview"].split("|", 1)
+    assert client.post(
+        "/api/payments/verify",
+        headers=_headers(stu_token),
+        json={"order_id": drain_ord["id"], "razorpay_order_id": init_d["razorpay_order_id"], "razorpay_payment_id": dpid, "razorpay_signature": dsig},
+    ).status_code == 200
+
+    # fid2 now has current_stock == 0 -> excluded from available_only=true, included in unavailable, flagged in alerts, blocked at order
+    avail_menu = client.get("/api/menu/items?available_only=true").json()
+    assert not any(i["id"] == fid2 for i in avail_menu)
+    unavail_menu = client.get("/api/menu/items?availability=unavailable").json()
+    assert any(i["id"] == fid2 for i in unavail_menu)
+    alerts_oos = client.get("/api/inventory/alerts", headers=_headers(staff_token)).json()
+    assert any(it["food_item_id"] == fid2 and it["current_stock"] == 0 for it in alerts_oos["out_of_stock_items"])
+    assert client.post("/api/orders", headers=_headers(priya_token), json={"items": [{"food_item_id": fid2, "quantity": 1}]}).status_code == 400
+
+    # 13. Concurrent checkout cannot oversell: set fid2 stock to 2 and race 6 concurrent orders of qty 1
+    assert client.post(f"/api/inventory/{fid2}/restock", headers=_headers(staff_token), json={"quantity": 2, "reason": "Race batch"}).status_code == 200
+
+    def _race_order(idx: int):
+        tok = stu_token if idx % 2 == 0 else priya_token
+        return client.post("/api/orders", headers=_headers(tok), json={"items": [{"food_item_id": fid2, "quantity": 1}]})
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        race_res = list(pool.map(_race_order, range(6)))
+
+    wins = [r for r in race_res if r.status_code == 201]
+    losses = [r for r in race_res if r.status_code in (400, 409)]
+    assert len(wins) == 2, f"Expected strictly 2 reserved orders, got {[r.status_code for r in race_res]}"
+    assert len(losses) == 4
+    inv_race = next(i for i in client.get("/api/inventory", headers=_headers(staff_token)).json() if i["food_item_id"] == fid2)
+    assert inv_race["current_stock"] == 0
+    assert inv_race["reserved_stock"] == 2
+
+    # Clean up race orders by cancelling one and paying one
+    for idx, win in enumerate(wins):
+        tok = stu_token if win.json()["student_id"] == client.get("/api/auth/me", headers=_headers(stu_token)).json()["id"] else priya_token
+        if idx == 0:
+            client.post(f"/api/orders/{win.json()['id']}/cancel", headers=_headers(tok))
+        else:
+            w_init = client.post("/api/payments/initiate", headers=_headers(tok), json={"order_id": win.json()["id"]}).json()
+            wpid, wsig = w_init["simulation_signature_preview"].split("|", 1)
+            w_ver = client.post(
+                "/api/payments/verify",
+                headers=_headers(tok),
+                json={"order_id": win.json()["id"], "razorpay_order_id": w_init["razorpay_order_id"], "razorpay_payment_id": wpid, "razorpay_signature": wsig},
+            )
+            assert w_ver.status_code == 200
+            # Collected order cannot be cancelled afterward (409)
+            w_qr = client.post("/api/staff/qr/verify", headers=_headers(staff_token), json={"token_code": w_ver.json()["qr_token"]["token_code"], "mark_completed": True})
+            assert w_qr.json()["valid"] is True
+            assert client.post(f"/api/admin/orders/{win.json()['id']}/cancel", headers=_headers(admin_token), json={"reason": "Late"}).status_code == 409
+
+    # Verify stock movement history recorded all lifecycle transitions before testing missing-inventory edge case
+    movements = client.get(f"/api/inventory/movements?food_item_id={fid}", headers=_headers(staff_token)).json()
+    mov_types = {m["movement_type"] for m in movements}
+    assert {"INITIAL_STOCK", "RESTOCK", "ORDER_RESERVED", "PAYMENT_CONFIRMED", "RESERVATION_RELEASED", "ORDER_CANCELLED_RESTORE"}.issubset(mov_types)
+
+    # 14. Missing inventory records cannot bypass stock validation
+    with SessionLocal() as db:
+        inv_row = db.query(Inventory).filter(Inventory.food_item_id == fid).first()
+        db.delete(inv_row)
+        db.commit()
+
+    assert not any(i["id"] == fid for i in client.get("/api/menu/items?available_only=true").json())
+    missing_inv_order = client.post("/api/orders", headers=_headers(stu_token), json={"items": [{"food_item_id": fid, "quantity": 1}]})
+    assert missing_inv_order.status_code == 400
+    assert "Inventory record is missing" in missing_inv_order.json()["detail"]
+
+    # Restocking recreates inventory cleanly
+    recreated = client.post(f"/api/inventory/{fid}/restock", headers=_headers(staff_token), json={"quantity": 15, "reason": "Re-initialized"})
+    assert recreated.status_code == 200 and recreated.json()["current_stock"] == 15
+
+
+def test_race_conditions_payment_cancel_collection_and_n_plus_1(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import datetime, timedelta, timezone
+    import threading
+    from sqlalchemy import event
+    import razorpay
+
+    from app.database.session import SessionLocal, engine
+    from app.models.enums import (
+        OrderStatus,
+        PaymentProvider,
+        PaymentStatus,
+        ReservationStatus,
+        StockMovementType,
+    )
+    from app.models.menu import Inventory, StockMovement, StockReservation
+    from app.models.order import Order, Payment
+    from app.services.inventory_service import get_inventory_alerts_summary
+
+    stu_token = _login("student@smartcanteen.edu", "Student@123")
+    staff_token = _login("staff@smartcanteen.edu", "Staff@123")
+    admin_token = _login("admin@smartcanteen.edu", "Admin@123")
+
+    cats = client.get("/api/menu/categories").json()
+    snacks_cat = next(c for c in cats if c["name"] == "Snacks & Street Food")
+    item_resp = client.post(
+        "/api/menu/items",
+        headers=_headers(admin_token),
+        json={
+            "category_id": snacks_cat["id"],
+            "name": "Concurrency Guard Cutlet",
+            "price": "30.00",
+            "initial_stock": 50,
+            "daily_prepared_qty": 50,
+            "low_stock_threshold": 5,
+            "unit": "pieces",
+        },
+    )
+    assert item_resp.status_code == 201, item_resp.text
+    fid = item_resp.json()["id"]
+
+    # 1. Pending orders never auto-expire + concurrent duplicate payment verification callbacks consume strictly once
+    ord_old = client.post(
+        "/api/orders",
+        headers=_headers(stu_token),
+        json={"items": [{"food_item_id": fid, "quantity": 2}]},
+    ).json()
+    init_old = client.post(
+        "/api/payments/initiate",
+        headers=_headers(stu_token),
+        json={"order_id": ord_old["id"]},
+    ).json()
+    pid_old, sig_old = init_old["simulation_signature_preview"].split("|", 1)
+
+    with SessionLocal() as db:
+        o_old = db.get(Order, ord_old["id"])
+        o_old.created_at = datetime.now(timezone.utc) - timedelta(hours=2)
+        db.commit()
+
+    # Booting app lifespan or checking inventory must NEVER auto-cancel pending unpaid orders
+    with TestClient(app) as live_client:
+        assert live_client.get("/api/inventory", headers=_headers(staff_token)).status_code == 200
+        assert live_client.get("/api/inventory/alerts", headers=_headers(staff_token)).status_code == 200
+    with SessionLocal() as db:
+        assert db.get(Order, ord_old["id"]).status == OrderStatus.AWAITING_PAYMENT
+
+    barrier = threading.Barrier(2)
+
+    def _do_verify():
+        barrier.wait()
+        return client.post(
+            "/api/payments/verify",
+            headers=_headers(stu_token),
+            json={
+                "order_id": ord_old["id"],
+                "razorpay_order_id": init_old["razorpay_order_id"],
+                "razorpay_payment_id": pid_old,
+                "razorpay_signature": sig_old,
+            },
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        v_resps = list(pool.map(lambda _: _do_verify(), range(2)))
+
+    assert any(r.status_code == 200 for r in v_resps)
+    assert all(r.status_code in (200, 409) for r in v_resps)
+    with SessionLocal() as db:
+        o_after = db.get(Order, ord_old["id"])
+        assert o_after.status == OrderStatus.PAID
+        assert o_after.qr_token is not None
+        res_rows = db.query(StockReservation).filter(StockReservation.order_id == ord_old["id"]).all()
+        assert len(res_rows) == 1 and res_rows[0].status == ReservationStatus.CONSUMED
+        conf_movs = (
+            db.query(StockMovement)
+            .filter(
+                StockMovement.order_id == ord_old["id"],
+                StockMovement.movement_type == StockMovementType.PAYMENT_CONFIRMED,
+            )
+            .all()
+        )
+        assert len(conf_movs) == 1
+        inv_after = db.query(Inventory).filter(Inventory.food_item_id == fid).first()
+        assert inv_after.current_stock == 48
+        assert inv_after.reserved_stock == 0
+
+    # Reset item stock cleanly to 50 for deterministic assertions in remaining subtests
+    with SessionLocal() as db:
+        inv_reset = db.query(Inventory).filter(Inventory.food_item_id == fid).first()
+        inv_reset.current_stock = 50
+        inv_reset.reserved_stock = 0
+        db.commit()
+
+    # 2. Payment failure vs unpaid cancellation race -> stock released strictly once
+    ord_race = client.post(
+        "/api/orders",
+        headers=_headers(stu_token),
+        json={"items": [{"food_item_id": fid, "quantity": 4}]},
+    ).json()
+    init_race = client.post(
+        "/api/payments/initiate",
+        headers=_headers(stu_token),
+        json={"order_id": ord_race["id"]},
+    ).json()
+
+    b2 = threading.Barrier(2)
+
+    def _fail_call():
+        b2.wait()
+        return client.post(
+            "/api/payments/fail",
+            headers=_headers(stu_token),
+            json={
+                "order_id": ord_race["id"],
+                "razorpay_order_id": init_race["razorpay_order_id"],
+                "reason": "Gateway timeout during cancel race",
+            },
+        )
+
+    def _cancel_unpaid():
+        b2.wait()
+        return client.post(f"/api/orders/{ord_race['id']}/cancel", headers=_headers(stu_token))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        rf = pool.submit(_fail_call)
+        rc = pool.submit(_cancel_unpaid)
+        fail_resp = rf.result()
+        c_resp = rc.result()
+
+    assert fail_resp.status_code in (200, 400, 409)
+    assert c_resp.status_code in (200, 400, 409)
+    assert 200 in (fail_resp.status_code, c_resp.status_code)
+    with SessionLocal() as db:
+        inv_f = db.query(Inventory).filter(Inventory.food_item_id == fid).first()
+        assert inv_f.current_stock == 50
+        assert inv_f.reserved_stock == 0
+        rel_movs = (
+            db.query(StockMovement)
+            .filter(
+                StockMovement.order_id == ord_race["id"],
+                StockMovement.movement_type == StockMovementType.RESERVATION_RELEASED,
+            )
+            .all()
+        )
+        assert len(rel_movs) == 1
+
+    # 4. Paid cancellation vs QR collection race + duplicate paid cancellation guard
+    for _trial in range(3):
+        ord_paid = client.post(
+            "/api/orders",
+            headers=_headers(stu_token),
+            json={"items": [{"food_item_id": fid, "quantity": 2}]},
+        ).json()
+        init_p = client.post(
+            "/api/payments/initiate",
+            headers=_headers(stu_token),
+            json={"order_id": ord_paid["id"]},
+        ).json()
+        ppid, psig = init_p["simulation_signature_preview"].split("|", 1)
+        pv = client.post(
+            "/api/payments/verify",
+            headers=_headers(stu_token),
+            json={
+                "order_id": ord_paid["id"],
+                "razorpay_order_id": init_p["razorpay_order_id"],
+                "razorpay_payment_id": ppid,
+                "razorpay_signature": psig,
+            },
+        )
+        assert pv.status_code == 200
+        pv_data = pv.json()
+        qr_payload = json.dumps(
+            {
+                "t": pv_data["qr_token"]["token_code"],
+                "o": pv_data["order_number"],
+                "s": pv_data["qr_token"]["qr_signature"],
+            },
+            separators=(",", ":"),
+        )
+
+        with SessionLocal() as db:
+            stock_before_race = db.query(Inventory).filter(Inventory.food_item_id == fid).first().current_stock
+
+        b4 = threading.Barrier(2)
+
+        def _admin_cancel():
+            b4.wait()
+            return client.post(
+                f"/api/admin/orders/{ord_paid['id']}/cancel",
+                headers=_headers(admin_token),
+                json={"reason": "Kitchen outage race check"},
+            )
+
+        def _staff_collect():
+            b4.wait()
+            return client.post(
+                "/api/staff/qr/verify",
+                headers=_headers(staff_token),
+                json={"qr_payload": qr_payload, "mark_completed": True},
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_ac = pool.submit(_admin_cancel)
+            f_sc = pool.submit(_staff_collect)
+            ac_resp = f_ac.result()
+            sc_resp = f_sc.result()
+
+        with SessionLocal() as db:
+            o_res = db.get(Order, ord_paid["id"])
+            inv_after_race = db.query(Inventory).filter(Inventory.food_item_id == fid).first()
+            restore_movs = (
+                db.query(StockMovement)
+                .filter(
+                    StockMovement.order_id == ord_paid["id"],
+                    StockMovement.movement_type == StockMovementType.ORDER_CANCELLED_RESTORE,
+                )
+                .all()
+            )
+            if o_res.status == OrderStatus.CANCELLED:
+                assert ac_resp.status_code == 200
+                assert sc_resp.json()["valid"] is False
+                assert inv_after_race.current_stock == stock_before_race + 2
+                assert len(restore_movs) == 1
+            else:
+                assert o_res.status == OrderStatus.COLLECTED
+                assert ac_resp.status_code == 409
+                assert sc_resp.json()["valid"] is True
+                assert inv_after_race.current_stock == stock_before_race
+                assert len(restore_movs) == 0
+
+        # Restore stock baseline to 50 before next check
+        with SessionLocal() as db:
+            inv_b = db.query(Inventory).filter(Inventory.food_item_id == fid).first()
+            inv_b.current_stock = 50
+            inv_b.reserved_stock = 0
+            db.commit()
+
+    # Duplicate concurrent paid cancellation on same order -> strictly 1 stock restore
+    ord_dup = client.post(
+        "/api/orders",
+        headers=_headers(stu_token),
+        json={"items": [{"food_item_id": fid, "quantity": 5}]},
+    ).json()
+    init_d = client.post("/api/payments/initiate", headers=_headers(stu_token), json={"order_id": ord_dup["id"]}).json()
+    dpid, dsig = init_d["simulation_signature_preview"].split("|", 1)
+    assert (
+        client.post(
+            "/api/payments/verify",
+            headers=_headers(stu_token),
+            json={
+                "order_id": ord_dup["id"],
+                "razorpay_order_id": init_d["razorpay_order_id"],
+                "razorpay_payment_id": dpid,
+                "razorpay_signature": dsig,
+            },
+        ).status_code
+        == 200
+    )
+
+    b5 = threading.Barrier(2)
+
+    def _dup_cancel(_):
+        b5.wait()
+        return client.post(
+            f"/api/admin/orders/{ord_dup['id']}/cancel",
+            headers=_headers(admin_token),
+            json={"reason": "Duplicate cancel protection"},
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        dc_resps = list(pool.map(_dup_cancel, range(2)))
+
+    assert sorted(r.status_code for r in dc_resps) == [200, 409]
+    with SessionLocal() as db:
+        inv_d = db.query(Inventory).filter(Inventory.food_item_id == fid).first()
+        assert inv_d.current_stock == 50
+        d_movs = (
+            db.query(StockMovement)
+            .filter(
+                StockMovement.order_id == ord_dup["id"],
+                StockMovement.movement_type == StockMovementType.ORDER_CANCELLED_RESTORE,
+            )
+            .all()
+        )
+        assert len(d_movs) == 1
+
+    # 5. Failed Razorpay refund & mid-flight CANCELLATION_PENDING blocking QR collection
+    ord_gw = client.post(
+        "/api/orders",
+        headers=_headers(stu_token),
+        json={"items": [{"food_item_id": fid, "quantity": 3}]},
+    ).json()
+    init_gw = client.post("/api/payments/initiate", headers=_headers(stu_token), json={"order_id": ord_gw["id"]}).json()
+    gpid, gsig = init_gw["simulation_signature_preview"].split("|", 1)
+    gw_verified = client.post(
+        "/api/payments/verify",
+        headers=_headers(stu_token),
+        json={
+            "order_id": ord_gw["id"],
+            "razorpay_order_id": init_gw["razorpay_order_id"],
+            "razorpay_payment_id": gpid,
+            "razorpay_signature": gsig,
+        },
+    )
+    assert gw_verified.status_code == 200
+    gw_data = gw_verified.json()
+    gw_qr = json.dumps(
+        {
+            "t": gw_data["qr_token"]["token_code"],
+            "o": gw_data["order_number"],
+            "s": gw_data["qr_token"]["qr_signature"],
+        },
+        separators=(",", ":"),
+    )
+    gw_token = gw_data["pickup_token"]
+
+    # Upgrade payment row to RAZORPAY_TEST to exercise 2-phase external refund path
+    with SessionLocal() as db:
+        gw_pay = (
+            db.query(Payment)
+            .filter(Payment.order_id == ord_gw["id"], Payment.status == PaymentStatus.SUCCESSFUL)
+            .first()
+        )
+        gw_pay.provider = PaymentProvider.RAZORPAY_TEST
+        gw_pay_id = gw_pay.id
+        db.commit()
+
+    refund_entered = threading.Event()
+    release_refund = threading.Event()
+    refund_outcome = {"fail": True}
+
+    class _StubPaymentResource:
+        def refund(self, rp_pid, amount_paise):
+            refund_entered.set()
+            release_refund.wait(timeout=5)
+            if refund_outcome["fail"]:
+                raise RuntimeError("Simulated Razorpay gateway timeout")
+            return {"id": "rfnd_test_ok", "payment_id": rp_pid, "amount": amount_paise, "status": "processed"}
+
+    class _StubRazorpayClient:
+        def __init__(self, auth=None):
+            self.payment = _StubPaymentResource()
+
+    monkeypatch.setattr(razorpay, "Client", _StubRazorpayClient)
+    monkeypatch.setenv("RAZORPAY_KEY_ID", "rzp_test_stub_key")
+    monkeypatch.setenv("RAZORPAY_KEY_SECRET", "rzp_test_stub_secret")
+    get_settings.cache_clear()
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            fut_cancel = pool.submit(
+                lambda: client.post(
+                    f"/api/admin/orders/{ord_gw['id']}/cancel",
+                    headers=_headers(admin_token),
+                    json={"reason": "Testing failed gateway refund"},
+                )
+            )
+            assert refund_entered.wait(timeout=5)
+
+            # While external refund HTTP call is in-flight, order must be in CANCELLATION_PENDING & block all collection paths
+            with SessionLocal() as db:
+                assert db.get(Order, ord_gw["id"]).status == OrderStatus.CANCELLATION_PENDING
+
+            mid_verify = client.post(
+                "/api/staff/qr/verify",
+                headers=_headers(staff_token),
+                json={"qr_payload": gw_qr, "mark_completed": True},
+            )
+            assert mid_verify.status_code == 200
+            assert mid_verify.json()["valid"] is False
+            assert "cancellation" in mid_verify.json()["message"].lower()
+
+            mid_collect = client.post(
+                "/api/staff/pickup/collect",
+                headers=_headers(staff_token),
+                json={"order_id": ord_gw["id"], "collection_method": "TOKEN"},
+            )
+            assert mid_collect.status_code == 409
+
+            mid_stu_collect = client.post(
+                f"/api/orders/{ord_gw['id']}/confirm-collection",
+                headers=_headers(stu_token),
+            )
+            assert mid_stu_collect.status_code == 409
+
+            mid_dup_cancel = client.post(
+                f"/api/admin/orders/{ord_gw['id']}/cancel",
+                headers=_headers(admin_token),
+                json={"reason": "Concurrent duplicate cancel"},
+            )
+            assert mid_dup_cancel.status_code == 409
+
+            release_refund.set()
+            failed_cancel_resp = fut_cancel.result()
+
+        assert failed_cancel_resp.status_code == 502
+        with SessionLocal() as db:
+            o_gw_after_fail = db.get(Order, ord_gw["id"])
+            assert o_gw_after_fail.status == OrderStatus.PAID
+            inv_gw_fail = db.query(Inventory).filter(Inventory.food_item_id == fid).first()
+            assert inv_gw_fail.current_stock == 47
+            assert (
+                db.query(StockMovement)
+                .filter(
+                    StockMovement.order_id == ord_gw["id"],
+                    StockMovement.movement_type == StockMovementType.ORDER_CANCELLED_RESTORE,
+                )
+                .count()
+                == 0
+            )
+            assert db.get(Payment, gw_pay_id).status == PaymentStatus.SUCCESSFUL
+
+        # Now allow refund to succeed cleanly -> cancels order, marks payment Refunded, restores stock once
+        refund_outcome["fail"] = False
+        ok_cancel_resp = client.post(
+            f"/api/admin/orders/{ord_gw['id']}/cancel",
+            headers=_headers(admin_token),
+            json={"reason": "Retry after gateway recovers"},
+        )
+        assert ok_cancel_resp.status_code == 200
+        assert ok_cancel_resp.json()["status"] == "Cancelled"
+        with SessionLocal() as db:
+            assert db.get(Payment, gw_pay_id).status == PaymentStatus.REFUNDED
+            assert db.query(Inventory).filter(Inventory.food_item_id == fid).first().current_stock == 50
+            assert (
+                db.query(StockMovement)
+                .filter(
+                    StockMovement.order_id == ord_gw["id"],
+                    StockMovement.movement_type == StockMovementType.ORDER_CANCELLED_RESTORE,
+                )
+                .count()
+                == 1
+            )
+        # Expired QR/token must reject after successful refund cancellation
+        after_refund_lookup = client.get(
+            "/api/staff/pickup/lookup",
+            headers=_headers(staff_token),
+            params={"token_code": gw_token},
+        )
+        assert after_refund_lookup.json()["valid"] is False
+    finally:
+        monkeypatch.setenv("RAZORPAY_KEY_ID", "")
+        monkeypatch.setenv("RAZORPAY_KEY_SECRET", "")
+        get_settings.cache_clear()
+
+    # 6. Verify N+1 fix on get_inventory_alerts_summary (constant query count regardless of item count)
+    query_count = {"n": 0}
+
+    def _count_queries(conn, cursor, statement, parameters, context, executemany):
+        query_count["n"] += 1
+
+    event.listen(engine, "before_cursor_execute", _count_queries)
+    try:
+        with SessionLocal() as db:
+            summary = get_inventory_alerts_summary(db)
+            assert (summary["in_stock_count"] + summary["low_stock_count"] + summary["out_of_stock_count"]) >= 10
+    finally:
+        event.remove(engine, "before_cursor_execute", _count_queries)
+
+    assert query_count["n"] <= 3, f"Expected eager-loaded alerts query count <= 3, got {query_count['n']}"
+
+
+
 
 
 

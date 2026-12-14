@@ -13,6 +13,7 @@ import {
 import { Link } from 'react-router-dom';
 import { COLLECTABLE_STATUSES, COLLECTED_STATUSES, StatusBadge } from '../../components/StatusStepper';
 import NativeDialog from '../../components/NativeDialog';
+import InventoryAlertsBanner from '../../components/InventoryAlertsBanner';
 
 const RACKS = ['ALL', 'A', 'B', 'C', 'D'];
 
@@ -30,7 +31,7 @@ const RACK_BADGE = {
   D: 'bg-rose-600 text-white',
 };
 
-export default function StaffQueuePage({ orders, loading, onRefresh }) {
+export default function StaffQueuePage({ orders, loading, onRefresh, alerts }) {
   const [rackFilter, setRackFilter] = useState('ALL');
   const [labelOrder, setLabelOrder] = useState(null);
 
@@ -92,6 +93,13 @@ export default function StaffQueuePage({ orders, loading, onRefresh }) {
           </button>
         </div>
       </div>
+
+      {/* Low-Stock & Out-of-Stock Alert Strip */}
+      <InventoryAlertsBanner
+        alerts={alerts}
+        manageLinkTo="/staff/inventory"
+        manageLabel="Restock in Inventory"
+      />
 
       {/* Rack A-D Summary Strip & Filter */}
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">

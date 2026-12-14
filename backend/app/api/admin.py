@@ -1,30 +1,50 @@
+import asyncio
 import csv
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import io
+import json
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+import razorpay
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.deps import require_admin
 from app.core.security import hash_password
 from app.database.session import get_db
 from app.models.analytics import FoodWastageRecord
-from app.models.enums import COLLECTABLE_ORDER_STATUSES, COLLECTED_ORDER_STATUSES, OrderStatus, PaymentStatus, UserRole
+from app.models.enums import (
+    COLLECTABLE_ORDER_STATUSES,
+    COLLECTED_ORDER_STATUSES,
+    OrderStatus,
+    PaymentProvider,
+    PaymentStatus,
+    UserRole,
+)
 from app.models.menu import FoodItem
-from app.models.order import Order, OrderItem, Payment
+from app.models.order import Order, OrderItem, OrderStatusHistory, Payment
 from app.models.user import StaffProfile, User
 from app.schemas.admin import WastageRecordCreate
 from app.schemas.auth import StaffCreateRequest, UserOut, UserStatusUpdate
 from app.schemas.order import (
     AdminLanesUpdateRequest,
     OrderOut,
+    PaidOrderCancelRequest,
     PaymentOut,
     PickupLaneConfigOut,
 )
+from app.services.inventory_service import (
+    _INVENTORY_LOCK,
+    _to_utc,
+    get_inventory_alerts_summary,
+    lock_order_row,
+    restore_stock_for_cancelled_paid_order,
+)
 from app.services.order_service import serialize_order
-from app.services.pickup_service import LANE_CODES, ensure_default_lanes, get_display_board_state
+from app.services.pickup_service import _HANDOVER_LOCK, LANE_CODES, ensure_default_lanes, get_display_board_state
 from app.services.ws_manager import ws_manager
 
 router = APIRouter(prefix="/api/admin", tags=["Admin Management"])
@@ -203,6 +223,291 @@ def admin_list_orders(
         q = q.filter(Order.status == status_filter)
     orders = q.order_by(Order.created_at.desc()).limit(limit).all()
     return [serialize_order(o) for o in orders]
+
+
+@router.post("/orders/{order_id}/cancel", response_model=OrderOut)
+async def admin_cancel_paid_order(
+    order_id: int,
+    payload: PaidOrderCancelRequest,
+    db: Session = Depends(get_db),
+    admin_user: User = Depends(require_admin),
+):
+    """
+    Cancel an eligible paid uncollected order safely across processes:
+    - Simulated payments finalize in one short locked transaction (no fake monetary refund claim).
+    - Gateway (Razorpay test) refunds use a 2-phase Cancellation Pending transition so no DB lock
+      is held during external HTTP calls while concurrent QR collection and duplicate refunds stay blocked.
+    """
+    settings = get_settings()
+    reason = payload.reason.strip()
+    now = datetime.now(timezone.utc)
+
+    # Phase 1: Lock Order row, validate eligibility, and either finalize (simulated) or claim CANCELLATION_PENDING
+    with _HANDOVER_LOCK:
+        with _INVENTORY_LOCK:
+            order = lock_order_row(db, order_id)
+            if not order:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found.")
+
+            if order.status == OrderStatus.CANCELLED:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Order is already cancelled.",
+                )
+            if order.status in COLLECTED_ORDER_STATUSES or order.collected_at is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Collected orders cannot be cancelled or restored to stock.",
+                )
+            if order.status == OrderStatus.AWAITING_PAYMENT:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Unpaid orders should be cancelled via the unpaid cancellation workflow.",
+                )
+
+            if order.status == OrderStatus.CANCELLATION_PENDING:
+                # Prevent duplicate simultaneous refund HTTP calls; allow stale recovery after 120s
+                upd_at = _to_utc(order.updated_at)
+                if upd_at and (now - upd_at) < timedelta(seconds=120):
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Order cancellation and refund are already in progress.",
+                    )
+                restore_status = OrderStatus.PAID.value
+                allowed_claim = [OrderStatus.CANCELLATION_PENDING.value]
+            elif order.status in COLLECTABLE_ORDER_STATUSES:
+                restore_status = order.status.value
+                allowed_claim = [s.value for s in COLLECTABLE_ORDER_STATUSES]
+            else:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Order cannot be cancelled in status '{order.status.value}'.",
+                )
+
+            paid_payments = [p for p in order.payments if p.status == PaymentStatus.SUCCESSFUL]
+            if not paid_payments:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="No successful payment found for this order.",
+                )
+
+            gateway_payments = [p for p in paid_payments if p.provider != PaymentProvider.SIMULATED_ACADEMIC]
+            if not gateway_payments:
+                # Fast path for SIMULATED_ACADEMIC (zero external HTTP call)
+                placeholders = ", ".join(f":st_{i}" for i in range(len(allowed_claim)))
+                params = {
+                    "cancelled": OrderStatus.CANCELLED.value,
+                    "now": now,
+                    "oid": order.id,
+                    **{f"st_{i}": v for i, v in enumerate(allowed_claim)},
+                }
+                upd = db.execute(
+                    text(
+                        "UPDATE orders SET status = :cancelled, updated_at = :now "
+                        f"WHERE id = :oid AND collected_at IS NULL AND status IN ({placeholders})"
+                    ),
+                    params,
+                )
+                if upd.rowcount == 0:
+                    db.rollback()
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Order state changed concurrently and could not be cancelled.",
+                    )
+                for pay in paid_payments:
+                    pay.status = PaymentStatus.REFUNDED
+                    pay.failure_reason = f"Academic simulated payment voided: {reason}"[:255]
+                    pay.raw_meta_json = json.dumps(
+                        {
+                            "mode": pay.provider.value,
+                            "simulated": True,
+                            "real_money_refunded": False,
+                            "reversal_reason": reason,
+                        }
+                    )
+                if order.qr_token:
+                    order.qr_token.is_used = True
+                    order.qr_token.used_at = order.qr_token.used_at or now
+                    order.qr_token.expires_at = now
+                restored_units = restore_stock_for_cancelled_paid_order(
+                    db,
+                    order=order,
+                    reason=f"Paid order {order.order_number} cancelled by admin: {reason}",
+                    performed_by_user_id=admin_user.id,
+                )
+                db.add(
+                    OrderStatusHistory(
+                        order_id=order.id,
+                        from_status=restore_status,
+                        to_status=OrderStatus.CANCELLED.value,
+                        changed_by_user_id=admin_user.id,
+                        note=f"Cancelled by admin ({admin_user.full_name}): {reason}. Restored {restored_units} stock unit(s).",
+                    )
+                )
+                db.commit()
+                db.expire_all()
+                updated = db.get(Order, order.id)
+            else:
+                # Validate gateway refund prerequisites BEFORE entering CANCELLATION_PENDING
+                for pay in gateway_payments:
+                    if not settings.razorpay_configured or not pay.razorpay_payment_id:
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail="Razorpay test credentials or payment ID missing; cannot verify gateway refund.",
+                        )
+                placeholders = ", ".join(f":st_{i}" for i in range(len(allowed_claim)))
+                params = {
+                    "pending": OrderStatus.CANCELLATION_PENDING.value,
+                    "now": now,
+                    "oid": order.id,
+                    **{f"st_{i}": v for i, v in enumerate(allowed_claim)},
+                }
+                upd = db.execute(
+                    text(
+                        "UPDATE orders SET status = :pending, updated_at = :now "
+                        f"WHERE id = :oid AND collected_at IS NULL AND status IN ({placeholders})"
+                    ),
+                    params,
+                )
+                if upd.rowcount == 0:
+                    db.rollback()
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Order state changed concurrently and could not enter cancellation.",
+                    )
+                db.add(
+                    OrderStatusHistory(
+                        order_id=order.id,
+                        from_status=restore_status,
+                        to_status=OrderStatus.CANCELLATION_PENDING.value,
+                        changed_by_user_id=admin_user.id,
+                        note=f"Initiated gateway refund for cancellation: {reason}",
+                    )
+                )
+                db.commit()
+                db.expire_all()
+                gateway_jobs = [
+                    (
+                        pay.id,
+                        pay.razorpay_payment_id,
+                        int((Decimal(pay.amount) * Decimal("100")).quantize(Decimal("1"))),
+                    )
+                    for pay in gateway_payments
+                ]
+                updated = None
+
+    if updated is None:
+        # Phase 2: External Razorpay HTTP refund OUTSIDE DB lock/transaction
+        refund_results = {}
+        try:
+            client = razorpay.Client(auth=(settings.RAZORPAY_KEY_ID, settings.RAZORPAY_KEY_SECRET))
+            for pay_id, rp_pid, amount_paise in gateway_jobs:
+                refund_results[pay_id] = await asyncio.to_thread(client.payment.refund, rp_pid, amount_paise)
+        except Exception as exc:
+            # Refund failed -> atomically revert CANCELLATION_PENDING back to restore_status; do NOT restore stock
+            revert_now = datetime.now(timezone.utc)
+            with _HANDOVER_LOCK:
+                with _INVENTORY_LOCK:
+                    locked = lock_order_row(db, order_id)
+                    if locked and locked.status == OrderStatus.CANCELLATION_PENDING:
+                        db.execute(
+                            text(
+                                "UPDATE orders SET status = :restore_st, updated_at = :now "
+                                "WHERE id = :oid AND status = :pending"
+                            ),
+                            {
+                                "restore_st": restore_status,
+                                "now": revert_now,
+                                "oid": order_id,
+                                "pending": OrderStatus.CANCELLATION_PENDING.value,
+                            },
+                        )
+                        db.add(
+                            OrderStatusHistory(
+                                order_id=order_id,
+                                from_status=OrderStatus.CANCELLATION_PENDING.value,
+                                to_status=restore_status,
+                                changed_by_user_id=admin_user.id,
+                                note=f"Gateway refund failed; reverted cancellation without restoring stock: {str(exc)[:140]}",
+                            )
+                        )
+                        db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Razorpay test refund failed: {exc}",
+            )
+
+        # Phase 3: Finalize cancellation & restore consumed stock inside short locked DB transaction
+        fin_now = datetime.now(timezone.utc)
+        with _HANDOVER_LOCK:
+            with _INVENTORY_LOCK:
+                order = lock_order_row(db, order_id)
+                if not order:
+                    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found.")
+                upd = db.execute(
+                    text(
+                        "UPDATE orders SET status = :cancelled, updated_at = :now "
+                        "WHERE id = :oid AND collected_at IS NULL AND status = :pending"
+                    ),
+                    {
+                        "cancelled": OrderStatus.CANCELLED.value,
+                        "now": fin_now,
+                        "oid": order.id,
+                        "pending": OrderStatus.CANCELLATION_PENDING.value,
+                    },
+                )
+                if upd.rowcount == 0:
+                    db.rollback()
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Order state changed concurrently before cancellation finalized.",
+                    )
+                for pay in order.payments:
+                    if pay.id in refund_results:
+                        pay.status = PaymentStatus.REFUNDED
+                        pay.failure_reason = f"Razorpay test refund processed: {reason}"[:255]
+                        pay.raw_meta_json = json.dumps(
+                            {"mode": pay.provider.value, "simulated": False, "refund": refund_results[pay.id]}
+                        )
+                    elif pay.status == PaymentStatus.SUCCESSFUL and pay.provider == PaymentProvider.SIMULATED_ACADEMIC:
+                        pay.status = PaymentStatus.REFUNDED
+                        pay.failure_reason = f"Academic simulated payment voided: {reason}"[:255]
+                        pay.raw_meta_json = json.dumps(
+                            {
+                                "mode": pay.provider.value,
+                                "simulated": True,
+                                "real_money_refunded": False,
+                                "reversal_reason": reason,
+                            }
+                        )
+                if order.qr_token:
+                    order.qr_token.is_used = True
+                    order.qr_token.used_at = order.qr_token.used_at or fin_now
+                    order.qr_token.expires_at = fin_now
+                restored_units = restore_stock_for_cancelled_paid_order(
+                    db,
+                    order=order,
+                    reason=f"Paid order {order.order_number} cancelled by admin: {reason}",
+                    performed_by_user_id=admin_user.id,
+                )
+                db.add(
+                    OrderStatusHistory(
+                        order_id=order.id,
+                        from_status=OrderStatus.CANCELLATION_PENDING.value,
+                        to_status=OrderStatus.CANCELLED.value,
+                        changed_by_user_id=admin_user.id,
+                        note=f"Cancelled by admin ({admin_user.full_name}): {reason}. Restored {restored_units} stock unit(s).",
+                    )
+                )
+                db.commit()
+                db.expire_all()
+                updated = db.get(Order, order.id)
+
+    serialized = serialize_order(updated)
+    await ws_manager.notify_order_event(updated.student_id, "order_cancelled", serialized)
+    await ws_manager.broadcast_display_board(get_display_board_state(db))
+    await ws_manager.broadcast_inventory_event("inventory_updated", get_inventory_alerts_summary(db))
+    return serialized
 
 
 @router.get("/transactions", response_model=List[PaymentOut])

@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app.api import admin, analytics, auth, complaints, menu, orders, payments, staff, ws
+from app.api import admin, analytics, auth, complaints, inventory, menu, orders, payments, staff, ws
 from app.core.config import get_settings
 from app.database.base import Base
 from app.database.session import engine, get_db
@@ -73,6 +73,7 @@ if settings.AUTO_SEED_ON_STARTUP:
 
 app.include_router(auth.router)
 app.include_router(menu.router)
+app.include_router(inventory.router)
 app.include_router(orders.router)
 app.include_router(payments.router)
 app.include_router(staff.router)

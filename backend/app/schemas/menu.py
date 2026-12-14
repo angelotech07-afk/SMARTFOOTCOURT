@@ -3,7 +3,7 @@ from decimal import Decimal
 from typing import Optional
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.models.enums import FoodType
+from app.models.enums import FoodType, StockMovementType
 
 
 class CategoryBase(BaseModel):
@@ -36,10 +36,14 @@ class CategoryOut(CategoryBase):
 class InventoryOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     current_stock: int
+    reserved_stock: int = 0
     daily_prepared_qty: int
     low_stock_threshold: int
     unit: str
     last_restocked_at: datetime
+    is_low_stock: bool = False
+    is_out_of_stock: bool = False
+    stock_status: str = "IN_STOCK"
 
 
 class FoodItemCreate(BaseModel):
@@ -57,6 +61,8 @@ class FoodItemCreate(BaseModel):
     tags: Optional[str] = Field(default=None, max_length=255)
     initial_stock: int = Field(default=50, ge=0)
     daily_prepared_qty: int = Field(default=50, ge=0)
+    low_stock_threshold: int = Field(default=10, ge=0)
+    unit: str = Field(default="plates", min_length=1, max_length=30)
 
 
 class FoodItemUpdate(BaseModel):
@@ -74,6 +80,67 @@ class FoodItemUpdate(BaseModel):
     tags: Optional[str] = Field(default=None, max_length=255)
     current_stock: Optional[int] = Field(default=None, ge=0)
     daily_prepared_qty: Optional[int] = Field(default=None, ge=0)
+    low_stock_threshold: Optional[int] = Field(default=None, ge=0)
+    unit: Optional[str] = Field(default=None, min_length=1, max_length=30)
+
+
+class RestockRequest(BaseModel):
+    quantity: int = Field(ge=1, le=5000)
+    reason: str = Field(default="New Batch", min_length=2, max_length=120)
+    update_daily_prepared: bool = True
+    notes: Optional[str] = Field(default=None, max_length=300)
+
+
+class AvailabilityUpdateRequest(BaseModel):
+    is_available: bool
+
+
+class InventorySettingsUpdateRequest(BaseModel):
+    current_stock: Optional[int] = Field(default=None, ge=0)
+    daily_prepared_qty: Optional[int] = Field(default=None, ge=0)
+    low_stock_threshold: Optional[int] = Field(default=None, ge=0)
+    unit: Optional[str] = Field(default=None, min_length=1, max_length=30)
+    reason: Optional[str] = Field(default=None, max_length=120)
+
+
+class InventoryItemOut(BaseModel):
+    food_item_id: int
+    name: str
+    category_id: int
+    category_name: Optional[str] = None
+    subcategory: Optional[str] = None
+    price: Decimal
+    image_url: Optional[str] = None
+    food_type: FoodType
+    is_available: bool
+    current_stock: int
+    reserved_stock: int
+    daily_prepared_qty: int
+    low_stock_threshold: int
+    unit: str
+    last_restocked_at: datetime
+    updated_at: datetime
+    is_low_stock: bool
+    is_out_of_stock: bool
+    stock_status: str
+
+
+class StockMovementOut(BaseModel):
+    id: int
+    food_item_id: int
+    food_item_name: str
+    order_id: Optional[int] = None
+    order_number: Optional[str] = None
+    performed_by_user_id: Optional[int] = None
+    performed_by_name: Optional[str] = None
+    performed_by_role: Optional[str] = None
+    movement_type: StockMovementType
+    previous_qty: int
+    change_qty: int
+    new_qty: int
+    reason: str
+    notes: Optional[str] = None
+    created_at: datetime
 
 
 class FoodItemOut(BaseModel):

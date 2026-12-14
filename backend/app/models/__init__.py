@@ -6,10 +6,12 @@ from app.models.enums import (
     PackingStatus,
     PaymentProvider,
     PaymentStatus,
+    ReservationStatus,
+    StockMovementType,
     UserRole,
 )
 from app.models.user import StaffProfile, StudentProfile, User
-from app.models.menu import FoodCategory, FoodItem, Inventory
+from app.models.menu import FoodCategory, FoodItem, Inventory, StockMovement, StockReservation
 from app.models.order import Order, OrderItem, OrderStatusHistory, Payment, PickupLaneConfig, QRToken
 from app.models.analytics import DemandPrediction, FoodWastageRecord
 from app.models.complaint import (
@@ -27,6 +29,8 @@ __all__ = [
     "PackingStatus",
     "PaymentStatus",
     "PaymentProvider",
+    "ReservationStatus",
+    "StockMovementType",
     "ComplaintCategory",
     "ComplaintStatus",
     "User",
@@ -35,6 +39,8 @@ __all__ = [
     "FoodCategory",
     "FoodItem",
     "Inventory",
+    "StockReservation",
+    "StockMovement",
     "Order",
     "OrderItem",
     "Payment",

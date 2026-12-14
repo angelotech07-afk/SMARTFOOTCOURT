@@ -12,6 +12,7 @@ from app.schemas.order import (
     PaymentInitiateResponse,
     PaymentVerifyRequest,
 )
+from app.services.inventory_service import get_inventory_alerts_summary
 from app.services.order_service import serialize_order
 from app.services.payment_service import (
     initiate_payment_for_order,
@@ -59,6 +60,7 @@ async def verify_payment(
     serialized = serialize_order(confirmed_order)
     await ws_manager.notify_order_event(confirmed_order.student_id, "order_confirmed", serialized)
     await ws_manager.broadcast_display_board(get_display_board_state(db))
+    await ws_manager.broadcast_inventory_event("inventory_updated", get_inventory_alerts_summary(db))
     return serialized
 
 
@@ -80,4 +82,5 @@ async def fail_payment(
     )
     serialized = serialize_order(updated)
     await ws_manager.send_to_student(updated.student_id, {"event": "payment_failed", "order": serialized})
+    await ws_manager.broadcast_inventory_event("inventory_updated", get_inventory_alerts_summary(db))
     return serialized

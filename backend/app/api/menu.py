@@ -11,10 +11,12 @@ from sqlalchemy.orm import Session, joinedload
 from app.core.config import get_settings
 from app.core.deps import require_admin
 from app.database.session import get_db
-from app.models.enums import FoodType, OrderStatus
+from app.models.enums import FoodType, OrderStatus, StockMovementType
 from app.models.menu import FoodCategory, FoodItem, Inventory
 from app.models.order import Order, OrderItem
 from app.models.user import User
+from app.services.inventory_service import get_inventory_alerts_summary, record_stock_movement
+from app.services.ws_manager import ws_manager
 from app.schemas.menu import (
     CategoryCreate,
     CategoryOut,
@@ -233,9 +235,18 @@ def list_food_items(
         q = q.filter(FoodItem.price <= max_price)
 
     if availability == "available" or available_only:
-        q = q.filter(FoodItem.is_available.is_(True), FoodCategory.is_active.is_(True))
+        q = q.filter(
+            FoodItem.is_available.is_(True),
+            FoodCategory.is_active.is_(True),
+            FoodItem.inventory.has(Inventory.current_stock > 0),
+        )
     elif availability == "unavailable":
-        q = q.filter(FoodItem.is_available.is_(False))
+        q = q.filter(
+            or_(
+                FoodItem.is_available.is_(False),
+                ~FoodItem.inventory.has(Inventory.current_stock > 0),
+            )
+        )
 
     if max_prep_time is not None:
         q = q.filter(FoodItem.prep_time_minutes <= max_prep_time)
@@ -285,7 +296,7 @@ def get_food_item(item_id: int, db: Session = Depends(get_db)):
 
 
 @router.post("/items", response_model=FoodItemOut, status_code=status.HTTP_201_CREATED)
-def create_food_item(
+async def create_food_item(
     payload: FoodItemCreate,
     _admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
@@ -322,17 +333,33 @@ def create_food_item(
     inv = Inventory(
         food_item_id=item.id,
         current_stock=payload.initial_stock,
+        reserved_stock=0,
         daily_prepared_qty=payload.daily_prepared_qty,
+        low_stock_threshold=payload.low_stock_threshold,
+        unit=payload.unit.strip(),
         last_restocked_at=datetime.now(timezone.utc),
     )
     db.add(inv)
+    db.flush()
+    record_stock_movement(
+        db,
+        food_item_id=item.id,
+        inventory_id=inv.id,
+        movement_type=StockMovementType.INITIAL_STOCK,
+        previous_qty=0,
+        change_qty=payload.initial_stock,
+        new_qty=payload.initial_stock,
+        reason="Initial stock created",
+        performed_by_user_id=_admin.id,
+    )
     db.commit()
     db.refresh(item)
+    await ws_manager.broadcast_inventory_event("inventory_updated", get_inventory_alerts_summary(db))
     return _serialize_item(item)
 
 
 @router.put("/items/{item_id}", response_model=FoodItemOut)
-def update_food_item(
+async def update_food_item(
     item_id: int,
     payload: FoodItemUpdate,
     _admin: User = Depends(require_admin),
@@ -375,18 +402,43 @@ def update_food_item(
     if payload.tags is not None:
         item.tags = payload.tags
 
-    if item.inventory is None and (payload.current_stock is not None or payload.daily_prepared_qty is not None):
-        item.inventory = Inventory(food_item_id=item.id)
+    needs_inv = any(
+        val is not None
+        for val in (payload.current_stock, payload.daily_prepared_qty, payload.low_stock_threshold, payload.unit)
+    )
+    if item.inventory is None and needs_inv:
+        item.inventory = Inventory(food_item_id=item.id, current_stock=0, reserved_stock=0)
+        db.add(item.inventory)
+        db.flush()
 
     if item.inventory:
         if payload.current_stock is not None:
-            item.inventory.current_stock = payload.current_stock
-            item.inventory.last_restocked_at = datetime.now(timezone.utc)
+            prev_qty = int(item.inventory.current_stock)
+            new_qty = int(payload.current_stock)
+            if new_qty != prev_qty:
+                item.inventory.current_stock = new_qty
+                item.inventory.last_restocked_at = datetime.now(timezone.utc)
+                record_stock_movement(
+                    db,
+                    food_item_id=item.id,
+                    inventory_id=item.inventory.id,
+                    movement_type=StockMovementType.MANUAL_ADJUSTMENT,
+                    previous_qty=prev_qty,
+                    change_qty=new_qty - prev_qty,
+                    new_qty=new_qty,
+                    reason="Admin menu stock edit",
+                    performed_by_user_id=_admin.id,
+                )
         if payload.daily_prepared_qty is not None:
             item.inventory.daily_prepared_qty = payload.daily_prepared_qty
+        if payload.low_stock_threshold is not None:
+            item.inventory.low_stock_threshold = payload.low_stock_threshold
+        if payload.unit is not None and payload.unit.strip():
+            item.inventory.unit = payload.unit.strip()[:30]
 
     db.commit()
     db.refresh(item)
+    await ws_manager.broadcast_inventory_event("inventory_updated", get_inventory_alerts_summary(db))
     live_sales = _get_live_sales_map(db)
     return _serialize_item(item, live_sales)
 

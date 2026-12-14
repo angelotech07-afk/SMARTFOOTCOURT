@@ -139,6 +139,9 @@ def verify_qr_or_token(
     if order.status == OrderStatus.CANCELLED:
         return False, "Order was cancelled and cannot be collected.", order, qr_record
 
+    if order.status == OrderStatus.CANCELLATION_PENDING:
+        return False, "Order cancellation and refund are currently in progress.", order, qr_record
+
     rack_label = order.pickup_rack or (f"Rack {order.pickup_lane}" if order.pickup_lane else "Counter")
     tok_label = order.pickup_token or qr_record.token_code
     return True, f"QR verified! Token {tok_label} at {rack_label} is valid for physical handover.", order, qr_record

@@ -13,21 +13,35 @@ import {
 } from 'lucide-react';
 import { api } from '../../services/api';
 import { useToast } from '../../context/ToastContext';
+import { useInventoryWebSocket } from '../../hooks/useOrderWebSocket';
+import InventoryAlertsBanner from '../../components/InventoryAlertsBanner';
 
 export default function AdminOverviewPage() {
   const { showToast } = useToast();
   const [overview, setOverview] = useState(null);
+  const [alerts, setAlerts] = useState(null);
   const [includeSample, setIncludeSample] = useState(true);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     setLoading(true);
-    api
-      .get(`/api/admin/overview?include_sample=${includeSample}`)
-      .then(setOverview)
+    Promise.all([
+      api.get(`/api/admin/overview?include_sample=${includeSample}`),
+      api.get('/api/inventory/alerts').catch(() => null),
+    ])
+      .then(([ov, al]) => {
+        setOverview(ov);
+        if (al) setAlerts(al);
+      })
       .catch((err) => showToast(err.message, { type: 'error' }))
       .finally(() => setLoading(false));
   }, [includeSample, showToast]);
+
+  useInventoryWebSocket((msg) => {
+    if (msg?.event === 'inventory_updated' && msg.alerts) {
+      setAlerts(msg.alerts);
+    }
+  }, true);
 
   const handleExportCsv = async () => {
     try {
@@ -97,6 +111,11 @@ export default function AdminOverviewPage() {
         </div>
       ) : (
         <>
+          <InventoryAlertsBanner
+            alerts={alerts}
+            manageLinkTo="/admin/menu"
+            manageLabel="Open Menu & Inventory"
+          />
           <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
             {kpis.map((k) => {
               const Icon = k.icon;

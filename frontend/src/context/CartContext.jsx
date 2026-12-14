@@ -21,14 +21,18 @@ export function CartProvider({ children }) {
   };
 
   const addItem = useCallback((foodItem, delta = 1) => {
+    const itemCap = foodItem.inventory ? Math.min(50, Math.max(0, Number(foodItem.inventory.current_stock))) : 0;
+    if (itemCap <= 0 && delta > 0) return;
+
     setItems((prev) => {
       const existing = prev.find((i) => i.id === foodItem.id);
       let next;
       if (existing) {
-        const newQty = Math.min(50, existing.quantity + delta);
+        const cap = itemCap || existing.maxStock || 50;
+        const newQty = Math.min(cap, existing.quantity + delta);
         next = newQty <= 0
           ? prev.filter((i) => i.id !== foodItem.id)
-          : prev.map((i) => (i.id === foodItem.id ? { ...i, quantity: newQty } : i));
+          : prev.map((i) => (i.id === foodItem.id ? { ...i, quantity: newQty, maxStock: cap } : i));
       } else if (delta > 0) {
         next = [
           ...prev,
@@ -39,7 +43,8 @@ export function CartProvider({ children }) {
             image_url: foodItem.image_url,
             is_veg: foodItem.is_veg,
             prep_time_minutes: foodItem.prep_time_minutes,
-            quantity: delta,
+            maxStock: itemCap,
+            quantity: Math.min(itemCap, delta),
           },
         ];
       } else {
@@ -54,7 +59,11 @@ export function CartProvider({ children }) {
     setItems((prev) => {
       const next = quantity <= 0
         ? prev.filter((i) => i.id !== foodItemId)
-        : prev.map((i) => (i.id === foodItemId ? { ...i, quantity: Math.min(50, quantity) } : i));
+        : prev.map((i) => {
+            if (i.id !== foodItemId) return i;
+            const cap = i.maxStock ? Math.min(50, i.maxStock) : 50;
+            return { ...i, quantity: Math.min(cap, quantity) };
+          });
       localStorage.setItem(CART_KEY, JSON.stringify(next));
       return next;
     });

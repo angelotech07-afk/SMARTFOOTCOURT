@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { getStoredToken, resolveWsUrl } from '../services/api';
 
-export function useOrderWebSocket(rolePath, onEvent, enabled = true) {
+function useAuthenticatedWebSocket(wsPath, onEvent, enabled = true) {
   const [status, setStatus] = useState('connecting'); // connecting | connected | reconnecting | offline
   const onEventRef = useRef(onEvent);
   onEventRef.current = onEvent;
@@ -22,7 +22,7 @@ export function useOrderWebSocket(rolePath, onEvent, enabled = true) {
 
     const connect = () => {
       if (stopped) return;
-      const url = resolveWsUrl(`/ws/orders/${rolePath}?token=${encodeURIComponent(token)}`);
+      const url = resolveWsUrl(`${wsPath}?token=${encodeURIComponent(token)}`);
       setStatus(attempt === 0 ? 'connecting' : 'reconnecting');
 
       ws = new WebSocket(url);
@@ -69,7 +69,15 @@ export function useOrderWebSocket(rolePath, onEvent, enabled = true) {
       clearInterval(pingTimer);
       ws?.close();
     };
-  }, [rolePath, enabled]);
+  }, [wsPath, enabled]);
 
   return status;
+}
+
+export function useOrderWebSocket(rolePath, onEvent, enabled = true) {
+  return useAuthenticatedWebSocket(`/ws/orders/${rolePath}`, onEvent, enabled);
+}
+
+export function useInventoryWebSocket(onEvent, enabled = true) {
+  return useAuthenticatedWebSocket('/ws/inventory', onEvent, enabled);
 }

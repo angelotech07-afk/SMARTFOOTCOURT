@@ -4,7 +4,7 @@ import { AuthProvider, useAuth } from './context/AuthContext';
 import { CartProvider } from './context/CartContext';
 import { ToastProvider, useToast } from './context/ToastContext';
 import { api } from './services/api';
-import { useOrderWebSocket } from './hooks/useOrderWebSocket';
+import { useInventoryWebSocket, useOrderWebSocket } from './hooks/useOrderWebSocket';
 
 import LoginPage from './pages/auth/LoginPage';
 import RegisterPage from './pages/auth/RegisterPage';
@@ -19,6 +19,7 @@ import StudentProfilePage from './pages/student/StudentProfilePage';
 
 import StaffLayout from './layouts/StaffLayout';
 import StaffQueuePage from './pages/staff/StaffQueuePage';
+import StaffInventoryPage from './pages/staff/StaffInventoryPage';
 import StaffVerifyQRPage from './pages/staff/StaffVerifyQRPage';
 import StaffCollectionHistoryPage from './pages/staff/StaffCollectionHistoryPage';
 import StaffSummaryPage from './pages/staff/StaffSummaryPage';
@@ -101,6 +102,11 @@ function StudentPortal() {
           type: 'success',
           title: 'Order Collected',
         });
+      } else if (msg.event === 'order_cancelled') {
+        showToast(`Order ${incoming.order_number} was cancelled.`, {
+          type: 'info',
+          title: 'Order Cancelled',
+        });
       }
     },
     [showToast]
@@ -158,12 +164,17 @@ function StudentPortal() {
 function StaffPortal() {
   const { showToast } = useToast();
   const [orders, setOrders] = useState([]);
+  const [alerts, setAlerts] = useState(null);
   const [loading, setLoading] = useState(true);
 
   const fetchQueue = useCallback(async () => {
     try {
-      const data = await api.get('/api/staff/orders');
+      const [data, alertRes] = await Promise.all([
+        api.get('/api/staff/orders'),
+        api.get('/api/inventory/alerts').catch(() => null),
+      ]);
       setOrders(data);
+      if (alertRes) setAlerts(alertRes);
     } catch {
       // ignore transient error
     } finally {
@@ -200,17 +211,33 @@ function StaffPortal() {
             title: 'Collection Completed',
           }
         );
+      } else if (msg.event === 'order_cancelled') {
+        showToast(
+          `Order ${msg.order.order_number} was cancelled and stock restored.`,
+          {
+            type: 'info',
+            title: 'Order Cancelled',
+          }
+        );
       }
     },
     [showToast]
   );
 
+  const handleInventoryWs = useCallback((msg) => {
+    if (msg?.event === 'inventory_updated' && msg.alerts) {
+      setAlerts(msg.alerts);
+    }
+  }, []);
+
   const wsStatus = useOrderWebSocket('staff', handleWsEvent, true);
+  useInventoryWebSocket(handleInventoryWs, true);
 
   return (
     <Routes>
-      <Route element={<StaffLayout wsStatus={wsStatus} />}>
-        <Route path="queue" element={<StaffQueuePage orders={orders} loading={loading} onRefresh={fetchQueue} />} />
+      <Route element={<StaffLayout wsStatus={wsStatus} alertCount={alerts?.total_alert_count ?? 0} />}>
+        <Route path="queue" element={<StaffQueuePage orders={orders} loading={loading} onRefresh={fetchQueue} alerts={alerts} />} />
+        <Route path="inventory" element={<StaffInventoryPage onAlertsChange={setAlerts} />} />
         <Route path="verify" element={<StaffVerifyQRPage orders={orders} onRefresh={fetchQueue} />} />
         <Route path="history" element={<StaffCollectionHistoryPage orders={orders} loading={loading} onRefresh={fetchQueue} />} />
         <Route path="summary" element={<StaffSummaryPage />} />

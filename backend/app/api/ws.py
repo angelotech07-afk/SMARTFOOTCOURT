@@ -86,3 +86,23 @@ async def public_display_board_ws(websocket: WebSocket):
         ws_manager.disconnect_display(websocket)
     except Exception:
         ws_manager.disconnect_display(websocket)
+
+
+@router.websocket("/ws/inventory")
+async def inventory_alerts_ws(websocket: WebSocket, token: str = Query(...)):
+    user = _authenticate_ws_token(token)
+    if not user or user.role not in (UserRole.STAFF, UserRole.ADMIN):
+        await websocket.close(code=1008)
+        return
+
+    await ws_manager.connect_inventory(websocket)
+    try:
+        await websocket.send_json({"event": "connected", "role": user.role.value, "user_id": user.id})
+        while True:
+            msg = await websocket.receive_text()
+            if msg == "ping":
+                await websocket.send_text("pong")
+    except WebSocketDisconnect:
+        ws_manager.disconnect_inventory(websocket)
+    except Exception:
+        ws_manager.disconnect_inventory(websocket)
